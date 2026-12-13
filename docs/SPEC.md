@@ -184,7 +184,18 @@ Before applying this precedence, at least one detector layer (`L0`–`L5`) must 
 
 ### Offline Evaluation Protocol (`eval.py`)
 
-- Expand `nodes` lists into per-node ground-truth targets `(node_id, label, start_ts, end_ts)`.
-- Merge consecutive positive predictions on the same `node_id` (and same `event_label` for Config D) with gap `<= 15 s` into predicted episodes `[ep_start, ep_end]`.
-- **Table 1 (Binary Anomaly Benchmark across Configs A: L1, B: L2, C: L3, D: Full L0–L5 — label-agnostic):** A target matches if any predicted episode on `node_id` overlaps `[start_ts - 15s, end_ts + 15s]`. Report Precision, Recall, F1, False Alarms per node-day, and Mean Detection Delay (s).
-- **Table 2 (Config D Multi-Class Event Classification):** Require matching `event_label` inside `[start_ts - 15s, end_ts + 15s]` and output per-class Precision/Recall/F1 plus a confusion matrix.
+- **Training and isolation:** `eval.py` reads only `--train` (default `data/train_data.jsonl`) to fit the L3 hourly/weekend baselines and the L4 Isolation Forest. It is deterministic and keeps both baselines and replay state in memory. It never reads, loads, creates, or overwrites `data/detector_baseline.joblib`.
+- **Target expansion:** Every entry in `--labels` (default `data/test_labels.json`) expands each `nodes` value into exactly one ground-truth target `(event_id, node_id, label, start_ts, end_ts)`. Event IDs are retained for traceability; target order follows label-list order and then `nodes` list order.
+- **Timestamp and replay order:** ISO-8601 timestamps are accepted only as timezone-aware UTC values. `--test` packets are replayed in ascending `(ts, node_id, seq)` timestamp order, with `replay_mode=True`. Sequences that evaluate as `duplicate` produce no positive result.
+- **Episode merging:** Predictions are grouped by `node_id`. A prediction is non-`Normal` when `event_label != "Normal"`.
+  - **Table 1:** Consecutive non-`Normal` predictions on the same node that are separated by no more than `15 s` merge into one episode `[first_ts, last_ts]`, across all non-`Normal` event labels. A `Normal` prediction ends a binary episode.
+  - **Table 2:** Consecutive predictions with the same `event_label` on the same node that are separated by no more than `15 s` merge into one episode `[first_ts, last_ts]`. `Normal` predictions and event-label changes end an episode.
+- **Interval overlap matching:** Expand target intervals to `[start_ts - 15 s, end_ts + 15 s]`, inclusive at both endpoints. A target is a true positive (TP) if at least one unused predicted episode on the same `node_id` overlaps that expanded interval. Table 1 matching is label-agnostic. Table 2 additionally requires `episode.event_label == target.label`.
+- **Episode and target accounting:** An episode that does not match an unmatched target is a false positive (FP). A target that has no matching episode is a false negative (FN). Episode-to-target matching is one-to-one.
+- **Reported metrics:** `Precision = TP / (TP + FP)` and `Recall = TP / (TP + FN)`, with a denominator of zero reported as `0.0`; `F1 = 2PR / (P + R)` with a denominator of zero reported as `0.0`. False Alarms per node-day is `FP / (num_nodes * test_days)`, where `num_nodes` is the number of distinct `node_id` values in `--test` and `test_days` is the number of distinct UTC calendar dates in `--test`. Mean Detection Delay is the mean of `max(0, first_matching_packet_ts - start_ts)` in seconds across matched targets, or `0.0` when no target is matched.
+- **Table 1 configs:**
+  - **Config A (L1 Thresholds):** Replay the full detector, but count a packet as positive only when `"L1"` is present in `triggered_layers`.
+  - **Config B (L2 Rolling MAD):** Replay the full detector, but count a packet as positive only when `"L2"` is present in `triggered_layers`.
+  - **Config C (L3 Contextual):** Replay the full detector, but count a packet as positive only when `"L3"` is present in `triggered_layers`.
+  - **Config D (Full L0–L5 Pipeline):** Replay the full detector and count packets whose `event_label != "Normal"` as positive.
+- **Table 2:** Use Config D predictions only. Report per-class Precision, Recall, F1, and False Alarms per node-day for every ground-truth class present in `--labels` plus any predicted non-`Normal` class. For each class, false alarms are unmatched predicted episodes of that class. A confusion matrix is the count of targets matched to predicted episodes of each row/column class, with ground-truth labels as rows and predicted labels as columns.
