@@ -48,6 +48,9 @@ READING_FIELDS = (
     "noise_hits",
     "edge_alert",
     "sim",
+    "is_fault",
+    "triggered_layers",
+    "event_label",
 )
 NULLABLE_FIELDS = (
     "lat",
@@ -157,7 +160,17 @@ def _utc_datetime(value: Any) -> datetime:
 
 def normalize_reading(packet: dict[str, Any]) -> dict[str, Any]:
     """Return only persisted schema fields and normalize nullable NaN values."""
-    values = {field: packet[field] for field in READING_FIELDS}
+    values = {
+        field: packet.get(
+            field,
+            {
+                "is_fault": False,
+                "triggered_layers": "",
+                "event_label": "Normal",
+            }.get(field),
+        )
+        for field in READING_FIELDS
+    }
     values["ts"] = _utc_datetime(values["ts"])
     for field in NULLABLE_FIELDS:
         value = values[field]

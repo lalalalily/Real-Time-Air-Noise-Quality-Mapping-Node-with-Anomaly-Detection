@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime
 import json
 import logging
 import os
@@ -11,7 +12,12 @@ from typing import Any
 import aiomqtt
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
-from backend.db import dispose_engine, insert_reading
+from backend.db import Event, SessionLocal, dispose_engine, insert_reading
+from backend.detector import (
+    initialize_detector,
+    process_packet as detect_packet,
+    save_detector_baseline,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -68,9 +74,30 @@ def _validate_node(record: dict[str, Any], topic_node: str) -> None:
 
 
 async def process_packet(packet: dict[str, Any], backfill: bool = False) -> None:
-    await insert_reading(packet)
+    detected = detect_packet(packet, backfill=backfill)
+    if detected.get("duplicate"):
+        return
+    await insert_reading(detected)
+    if not backfill and (
+        detected["is_fault"] or detected["event_label"] != "Normal"
+    ):
+        timestamp = datetime.fromisoformat(detected["ts"].replace("Z", "+00:00"))
+        event = Event(
+            node_id=detected["node_id"],
+            start_ts=timestamp.replace(tzinfo=None),
+            end_ts=timestamp.replace(tzinfo=None),
+            lat=detected.get("lat"),
+            lon=detected.get("lon"),
+            triggered_layers=detected["triggered_layers"],
+            event_label=detected["event_label"],
+            severity="high" if detected["is_fault"] else "medium",
+            sim=detected["sim"],
+        )
+        async with SessionLocal() as session:
+            async with session.begin():
+                session.add(event)
     if not backfill:
-        await connections.broadcast(packet)
+        await connections.broadcast(detected)
 
 
 async def handle_mqtt_message(topic: str, payload: bytes | str) -> None:
@@ -168,6 +195,7 @@ def _subscriber_finished(task: asyncio.Task[None]) -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    initialize_detector()
     subscriber = asyncio.create_task(run_mqtt_subscriber(), name="mqtt-subscriber")
     subscriber.add_done_callback(_subscriber_finished)
     try:
@@ -178,6 +206,7 @@ async def lifespan(_: FastAPI):
             await subscriber
         except asyncio.CancelledError:
             pass
+        save_detector_baseline()
         await dispose_engine()
 
 
