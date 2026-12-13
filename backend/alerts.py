@@ -5,6 +5,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
+from html import escape
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -26,14 +27,13 @@ UNSUBSCRIBED_MESSAGE = (
     "Unsubscribed from alerts. Send /start anytime to re-enable."
 )
 _last_alert_at: dict[tuple[str, str], float] = {}
+DISPLAY_EVENT_LABELS = {
+    "Combustion / chemical fumes": "Smoke / chemical fumes",
+}
 
 
 def _enabled(value: str | None) -> bool:
     return (value or "").strip().lower() in ("1", "true", "yes", "on")
-
-
-def _display_value(value: Any) -> str:
-    return "N/A" if value is None else str(value)
 
 
 def _chat_id(value: Any) -> str:
@@ -130,21 +130,70 @@ def format_alert_message(packet: dict[str, Any], severity: str) -> str:
         timestamp = timestamp.replace(tzinfo=timezone.utc)
     baku_time = timestamp.astimezone(BAKU_TIMEZONE)
 
+    severity_text = str(severity)
+    severity_lower = severity_text.lower()
+    event_label = str(packet.get("event_label", "Unknown"))
+    display_title = DISPLAY_EVENT_LABELS.get(event_label, event_label)
+    badge = {
+        "high": "🔴",
+        "critical": "🔴",
+        "medium": "🟠",
+        "warning": "🟠",
+        "low": "🟡",
+        "info": "🟡",
+    }.get(severity_lower, "⚪")
+
+    def metric(name: str, precision: str, unit: str) -> str:
+        value = packet.get(name)
+        if value is None:
+            return "N/A"
+        return format(value, precision) + unit
+
+    gas_ratio = packet.get("gas_ratio")
+    if gas_ratio is None:
+        air_quality = "N/A"
+    else:
+        if gas_ratio >= 0.90:
+            rating = "Good"
+        elif gas_ratio >= 0.75:
+            rating = "Moderate"
+        elif gas_ratio >= 0.55:
+            rating = "Poor"
+        else:
+            rating = "Hazardous"
+        air_quality = "{0} ({1:.2f}×)".format(rating, gas_ratio)
+
     lines = [
-        "Air quality alert",
-        "Time (Baku): {0}".format(baku_time.strftime("%Y-%m-%d %H:%M:%S %Z")),
-        "Node: {0}".format(packet.get("node_id", "unknown")),
-        "Event: {0}".format(packet.get("event_label", "Unknown")),
-        "Triggered layers: {0}".format(packet.get("triggered_layers") or "None"),
-        "Severity: {0}".format(severity),
-        "Gas ratio: {0}".format(_display_value(packet.get("gas_ratio"))),
-        "Noise index: {0}".format(_display_value(packet.get("noise_idx"))),
-        "Temperature: {0}".format(_display_value(packet.get("temp"))),
-        "Relative humidity: {0}".format(_display_value(packet.get("rh"))),
+        "{0} <b>{1}</b> · <code>{2}</code>".format(
+            badge,
+            escape(display_title),
+            escape(str(packet.get("node_id", "unknown"))),
+        ),
+        "💨 Air Quality: <b>{0}</b>".format(air_quality),
+        "🔊 Noise: <b>{0}</b>".format(metric("noise_idx", ".1f", " dB")),
+        "🌡️ Temp: <b>{0}</b>  |  💧 Humidity: <b>{1}</b>".format(
+            metric("temp", ".1f", "°C"),
+            metric("rh", ".0f", "%"),
+        ),
     ]
+    footer = "🕒 {0} · {1}".format(
+        baku_time.strftime("%H:%M:%S"),
+        escape(severity_text.capitalize()),
+    )
+    layers = packet.get("triggered_layers")
+    if layers is not None and str(layers).strip():
+        footer += " · Layers: {0}".format(escape(str(layers).strip()))
+    lines.append(footer)
+
     lat, lon = packet.get("lat"), packet.get("lon")
     if lat is not None and lon is not None:
-        lines.append("Map: https://maps.google.com/?q={0},{1}".format(lat, lon))
+        map_url = "https://maps.google.com/?q={0},{1}".format(
+            escape(str(lat), quote=True),
+            escape(str(lon), quote=True),
+        )
+        lines.append(
+            '<a href="{0}">📍 Open in Google Maps</a>'.format(map_url)
+        )
     return "\n".join(lines)
 
 
@@ -156,7 +205,12 @@ async def _send_message(
 ) -> httpx.Response:
     response = await client.post(
         "https://api.telegram.org/bot{0}/sendMessage".format(token),
-        json={"chat_id": chat_id, "text": text},
+        json={
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": False,
+        },
     )
     response.raise_for_status()
     return response

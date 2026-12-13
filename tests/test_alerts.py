@@ -87,18 +87,82 @@ def setup_dispatch(monkeypatch, tmp_path):
 
 
 def test_message_format_includes_baku_time_metrics_layers_and_map():
-    message = alerts.format_alert_message(sample_packet(), "medium")
+    message = alerts.format_alert_message(
+        sample_packet(
+            node_id='node<&"',
+            event_label="Noise <alert> & fumes",
+            triggered_layers="L1 & <L2>",
+            gas_ratio=0.90,
+        ),
+        "critical",
+    )
 
-    assert "Time (Baku): 2026-12-13 13:15:00 +04" in message
-    assert "Node: hero-01" in message
-    assert "Event: General multivariate anomaly" in message
-    assert "Triggered layers: L1,L2" in message
-    assert "Severity: medium" in message
-    assert "Gas ratio: 0.42" in message
-    assert "Noise index: 78.5" in message
-    assert "Temperature: 36.2" in message
-    assert "Relative humidity: 61.2" in message
-    assert "https://maps.google.com/?q=40.5897,49.6686" in message
+    assert "🔴 <b>Noise &lt;alert&gt; &amp; fumes</b> · <code>node&lt;&amp;&quot;</code>" in message
+    assert "💨 Air Quality: <b>Good (0.90×)</b>" in message
+    assert "🔊 Noise: <b>78.5 dB</b>" in message
+    assert "🌡️ Temp: <b>36.2°C</b>  |  💧 Humidity: <b>61%</b>" in message
+    metadata = "🕒 13:15:00 · Critical · Layers: L1 &amp; &lt;L2&gt;"
+    assert metadata in message
+    assert "|" not in message.splitlines()[4]
+    assert "Severity:" not in message.splitlines()[4]
+    assert (
+        '<a href="https://maps.google.com/?q=40.5897,49.6686">'
+        "📍 Open in Google Maps</a>"
+    ) in message
+
+
+def test_verbose_event_label_uses_compact_display_title():
+    message = alerts.format_alert_message(
+        sample_packet(event_label="Combustion / chemical fumes"),
+        "high",
+    )
+
+    assert "🔴 <b>Smoke / chemical fumes</b> · <code>hero-01</code>" in message
+    assert "Combustion / chemical fumes" not in message
+
+
+def test_empty_layers_are_omitted_and_missing_metrics_are_safe():
+    message = alerts.format_alert_message(
+        sample_packet(
+            triggered_layers="",
+            gas_ratio=None,
+            noise_idx=None,
+            temp=None,
+            rh=None,
+            lat=None,
+            lon=None,
+        ),
+        "low",
+    )
+
+    assert "🟡 <b>General multivariate anomaly</b>" in message
+    assert "💨 Air Quality: <b>N/A</b>" in message
+    assert "🔊 Noise: <b>N/A</b>" in message
+    assert "🌡️ Temp: <b>N/A</b>  |  💧 Humidity: <b>N/A</b>" in message
+    assert "🕒 13:15:00 · Low" in message
+    assert "Layers:" not in message
+    assert "Open in Google Maps" not in message
+
+
+def test_air_quality_rating_thresholds_and_numeric_indication():
+    cases = (
+        (0.90, "Good (0.90×)"),
+        (0.75, "Moderate (0.75×)"),
+        (0.55, "Poor (0.55×)"),
+        (0.549, "Hazardous (0.55×)"),
+        (None, "N/A"),
+    )
+
+    for gas_ratio, expected_rating in cases:
+        message = alerts.format_alert_message(
+            sample_packet(gas_ratio=gas_ratio),
+            "medium",
+        )
+
+        assert (
+            "💨 Air Quality: <b>{0}</b>".format(expected_rating)
+            in message
+        )
 
 
 def test_alert_sim_false_suppresses_simulator_alert(monkeypatch, tmp_path):
@@ -127,6 +191,9 @@ def test_alert_sim_true_allows_simulator_alert(monkeypatch, tmp_path):
 
     assert sent is True
     assert len(FakeClient.sent) == 1
+    payload = FakeClient.sent[0][1]
+    assert payload["parse_mode"] == "HTML"
+    assert payload["disable_web_page_preview"] is False
 
 
 def test_backfill_suppresses_alert(monkeypatch, tmp_path):
