@@ -304,22 +304,33 @@ def _l5_result(
         if not anomalous:
             continue
 
-        supported = [
-            neighbor[channel]
-            for _, neighbor in neighbors
+        channel_neighbors = [
+            (distance, neighbor[channel])
+            for distance, neighbor in neighbors
             if channel in neighbor
-            and (
-                neighbor[channel] < -scales[channel]
-                if channel == "gas_ratio"
-                else neighbor[channel] > scales[channel]
-            )
         ]
         weighted_neighbors = [
             (distance, neighbor[channel])
             for distance, neighbor in neighbors
             if channel in neighbor and distance > 1e-6
         ]
-        if len(supported) >= 2 and len(weighted_neighbors) >= 2:
+        supported = [
+            value
+            for _, value in channel_neighbors
+            if (
+                value < -scales[channel]
+                if channel == "gas_ratio"
+                else value > scales[channel]
+            )
+        ]
+        shared_shift_candidate = (
+            len(channel_neighbors) == 1 and len(weighted_neighbors) == 1
+        ) or (
+            len(channel_neighbors) >= 2
+            and len(supported) >= 2
+            and len(weighted_neighbors) >= 2
+        )
+        if shared_shift_candidate:
             weights = [
                 1.0 / (distance * distance)
                 for distance, _ in weighted_neighbors
@@ -342,7 +353,7 @@ def _l5_result(
             if same_direction:
                 is_plume = True
                 continue
-        if len(neighbors) >= 2:
+        if channel_neighbors:
             is_fault = True
 
     _spatial_history[node_id] = {
@@ -561,23 +572,35 @@ def _classify(
         or l2_channels.get("gas_ratio", False)
         or l3_channels.get("gas_ratio", False)
     )
-    non_gas_anomaly = bool(
-        {"noise_idx", "temp"} & l1_channels
-        or l2_channels.get("noise_idx", False)
-        or l2_channels.get("temp", False)
-        or l3_channels.get("noise_idx", False)
-        or l3_channels.get("temp", False)
-    )
-
     gas_change = _five_minute_change(node_id, "gas_ratio", gas_ratio, timestamp)
     temp_change = _five_minute_change(node_id, "temp", temp, timestamp)
+    gas_layer_triggered = (
+        "gas_ratio" in l1_channels
+        or l2_channels.get("gas_ratio", False)
+        or l3_channels.get("gas_ratio", False)
+    )
+    non_gas_layer_triggered = (
+        bool({"noise_idx", "temp"} & l1_channels)
+        or any(
+            triggered
+            for channel, triggered in l2_channels.items()
+            if channel != "gas_ratio"
+        )
+        or any(
+            triggered
+            for channel, triggered in l3_channels.items()
+            if channel != "gas_ratio"
+        )
+        or l4_triggered
+    )
     drift_context = (
         (rh is not None and rh > 85.0)
         or (temp_change is not None and temp_change > 3.0)
     )
     if (
         gas_anomaly
-        and not non_gas_anomaly
+        and gas_layer_triggered
+        and not non_gas_layer_triggered
         and drift_context
         and gas_change is not None
         and abs(gas_change) < 0.15

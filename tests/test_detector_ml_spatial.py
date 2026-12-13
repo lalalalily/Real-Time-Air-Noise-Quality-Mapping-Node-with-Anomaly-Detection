@@ -252,6 +252,55 @@ def test_l5_handles_colocated_neighbors_without_zero_distance_weights():
     assert is_plume is False
 
 
+def test_l5_skips_when_no_valid_neighbors_are_available():
+    prime_baseline("sim-00")
+
+    is_fault, is_plume = detector._l5_result(
+        packet("sim-00", noise_idx=60.5),
+        START,
+    )
+
+    assert is_fault is False
+    assert is_plume is False
+
+
+def test_l5_single_neighbor_spike_is_classified_as_fault():
+    prime_baseline("sim-00")
+    detector._spatial_history["sim-01"] = {
+        "timestamp": START,
+        "lat": 40.5897,
+        "lon": 49.6736,
+        "residuals": {"noise_idx": 0.0},
+    }
+
+    result = detector.process_packet(
+        packet("sim-00", noise_idx=60.5, noise_peak=65.0),
+        now=START + timedelta(seconds=1),
+    )
+
+    assert result["is_fault"] is True
+    assert result["event_label"] == "Hardware / sensor fault"
+    assert "L5" in result["triggered_layers"]
+
+
+def test_l5_single_neighbor_shared_residual_shift_is_plume():
+    prime_baseline("sim-00")
+    detector._spatial_history["sim-01"] = {
+        "timestamp": START,
+        "lat": 40.5897,
+        "lon": 49.6736,
+        "residuals": {"noise_idx": 20.0},
+    }
+
+    is_fault, is_plume = detector._l5_result(
+        packet("sim-00", noise_idx=60.5),
+        START,
+    )
+
+    assert is_fault is False
+    assert is_plume is True
+
+
 def test_l5_residuals_use_each_nodes_own_baseline():
     prime_baseline("sim-00")
     prime_baseline("sim-01")

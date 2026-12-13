@@ -149,6 +149,41 @@ def test_high_humidity_suppresses_gas_only_sustained_anomaly():
     assert result["event_label"] == "Humidity / thermal drift"
 
 
+def test_slow_gas_drift_with_high_humidity_is_suppressed():
+    result = None
+    for index, gas_ratio in enumerate((0.60, 0.58, 0.56, 0.54, 0.52, 0.52)):
+        result = process(
+            packet(
+                seconds=index * 5,
+                gas_ratio=gas_ratio,
+                gas_raw=round(gas_ratio * 4095),
+                rh=90.0,
+            )
+        )
+
+    assert result is not None
+    assert "L1" in result["triggered_layers"]
+    assert result["event_label"] == "Humidity / thermal drift"
+
+
+def test_sharp_gas_spike_with_high_humidity_is_not_suppressed():
+    process(packet(seconds=0, gas_ratio=0.70, gas_raw=2867, rh=90.0))
+    result = process(
+        packet(seconds=5, gas_ratio=0.45, gas_raw=1843, rh=90.0)
+    )
+
+    assert result["event_label"] == "Combustion / chemical fumes"
+
+
+def test_gas_anomaly_without_drift_context_is_not_suppressed():
+    process(packet(seconds=0, gas_ratio=0.70, gas_raw=2867, rh=60.0))
+    result = process(
+        packet(seconds=5, gas_ratio=0.52, gas_raw=2130, rh=60.0)
+    )
+
+    assert result["event_label"] == "Combustion / chemical fumes"
+
+
 def test_classifier_distinguishes_traffic_and_horn_with_traffic_precedence():
     traffic = process(
         packet(seconds=0, gas_ratio=0.7, noise_idx=70.0, noise_peak=75.0)
