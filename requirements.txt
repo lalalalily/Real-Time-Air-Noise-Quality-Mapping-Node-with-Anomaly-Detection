@@ -1,0 +1,13 @@
+fastapi
+uvicorn[standard]
+aiomqtt
+SQLAlchemy[asyncio]
+asyncmy
+cryptography
+numpy
+pandas
+scikit-learn
+joblib
+httpx
+pytest
+pytest-asyncio

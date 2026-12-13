@@ -1,0 +1,7 @@
+.github/copilot-instructions.md
+.github/instructions/AGENTS.md
+.env
+mosquitto/pwfile
+data/
+__pycache__/
+.venv/

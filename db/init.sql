@@ -1,0 +1,41 @@
+CREATE TABLE IF NOT EXISTS readings (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    schema_version TINYINT NOT NULL,
+    seq INT UNSIGNED NOT NULL,
+    node_id VARCHAR(32) NOT NULL,
+    ts DATETIME(3) NOT NULL,
+    time_src VARCHAR(8) NOT NULL,
+    mode VARCHAR(8) NOT NULL,
+    lat DOUBLE NULL,
+    lon DOUBLE NULL,
+    fix BOOLEAN NOT NULL,
+    sats TINYINT UNSIGNED NOT NULL,
+    gas_raw SMALLINT UNSIGNED NULL,
+    gas_ratio FLOAT NULL,
+    temp FLOAT NULL,
+    rh FLOAT NULL,
+    noise_idx FLOAT NULL,
+    noise_peak FLOAT NULL,
+    noise_hits SMALLINT UNSIGNED NULL,
+    edge_alert BOOLEAN NOT NULL,
+    sim BOOLEAN NOT NULL,
+    is_fault BOOLEAN NOT NULL DEFAULT FALSE,
+    triggered_layers VARCHAR(64) NOT NULL DEFAULT '',
+    event_label VARCHAR(64) NOT NULL DEFAULT 'Normal',
+    UNIQUE KEY uq_node_ts (node_id, ts),
+    KEY idx_ts (ts)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS events (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    node_id VARCHAR(32) NOT NULL,
+    start_ts DATETIME(3) NOT NULL,
+    end_ts DATETIME(3) NOT NULL,
+    lat DOUBLE NULL,
+    lon DOUBLE NULL,
+    triggered_layers VARCHAR(64) NOT NULL,
+    event_label VARCHAR(64) NOT NULL,
+    severity VARCHAR(16) NOT NULL,
+    sim BOOLEAN NOT NULL,
+    KEY idx_events_start (start_ts)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
