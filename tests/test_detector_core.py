@@ -1,0 +1,177 @@
+from datetime import datetime, timedelta, timezone
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from backend.detector import process_packet, reset_detector_state
+
+
+UTC = timezone.utc
+START = datetime(2026, 12, 13, 8, 0, tzinfo=UTC)
+
+
+def packet(node_id="test-node", seconds=0, **overrides):
+    timestamp = START + timedelta(seconds=seconds)
+    result = {
+        "schema_version": 1,
+        "seq": seconds // 5,
+        "node_id": node_id,
+        "ts": timestamp.isoformat().replace("+00:00", "Z"),
+        "time_src": "gps",
+        "mode": "stationary",
+        "lat": 40.5897,
+        "lon": 49.6686,
+        "fix": True,
+        "sats": 8,
+        "gas_raw": 1420,
+        "gas_ratio": 0.8,
+        "temp": 20.0,
+        "rh": 60.0,
+        "noise_idx": 40.0,
+        "noise_peak": 60.0,
+        "noise_hits": 0,
+        "edge_alert": False,
+        "sim": False,
+    }
+    result.update(overrides)
+    return result
+
+
+def process(sample, *, backfill=False, now=None):
+    timestamp = datetime.fromisoformat(sample["ts"].replace("Z", "+00:00"))
+    return process_packet(
+        sample,
+        now=now or timestamp + timedelta(seconds=1),
+        backfill=backfill,
+    )
+
+
+def setup_function():
+    reset_detector_state()
+
+
+def test_duplicate_live_packet_is_dropped_without_reprocessing():
+    sample = packet(seconds=5)
+
+    first = process(sample)
+    duplicate = process(sample)
+
+    assert first["event_label"] == "Normal"
+    assert duplicate == {"duplicate": True}
+
+
+def test_backfill_does_not_change_live_dedup_or_detection_state():
+    process(packet(seconds=0))
+    backfilled = process(packet(seconds=5, gas_ratio=0.4), backfill=True)
+
+    assert backfilled["is_fault"] is False
+    assert process(packet(seconds=0)) == {"duplicate": True}
+    live = process(packet(seconds=5, gas_ratio=0.8))
+    assert live["event_label"] == "Normal"
+    assert live["triggered_layers"] == ""
+
+
+def test_flatline_fault_does_not_mask_other_sensor_rules():
+    result = None
+    for second in range(0, 50, 5):
+        result = process(
+            packet(
+                seconds=second,
+                gas_raw=1420,
+                gas_ratio=0.8 + (second % 10) / 1000,
+                temp=36.0 if second >= 35 else 20.0,
+            )
+        )
+
+    assert result is not None
+    assert result["is_fault"] is True
+    assert result["event_label"] == "Hardware / sensor fault"
+    assert result["triggered_layers"] == "L0,L1"
+
+
+def test_l1_requires_three_consecutive_packets_within_fifteen_seconds():
+    for second in (0, 10, 20):
+        result = process(packet(seconds=second, temp=36.0))
+
+    assert "L1" not in result["triggered_layers"]
+
+
+def test_simulated_l2_detects_directional_gas_ratio_drop():
+    result = None
+    for index in range(20):
+        value = 0.78 if index % 2 == 0 else 0.82
+        result = process(
+            packet(
+                seconds=index * 5,
+                sim=True,
+                gas_ratio=value,
+                gas_raw=round(value * 4095),
+                noise_idx=40.0 + (index % 2) / 10,
+            )
+        )
+
+    result = process(
+        packet(
+            seconds=100,
+            sim=True,
+            gas_ratio=0.5,
+            gas_raw=2048,
+            noise_idx=40.1,
+        )
+    )
+
+    assert result["triggered_layers"] == "L2"
+    assert result["event_label"] == "Combustion / chemical fumes"
+
+
+def test_high_humidity_suppresses_gas_only_sustained_anomaly():
+    for index in range(3):
+        process(
+            packet(
+                seconds=index * 5,
+                gas_ratio=0.6,
+                gas_raw=2457,
+                rh=90.0,
+            )
+        )
+    result = process(
+        packet(seconds=15, gas_ratio=0.52, gas_raw=2130, rh=90.0)
+    )
+    result = process(
+        packet(seconds=20, gas_ratio=0.52, gas_raw=2130, rh=90.0)
+    )
+    result = process(
+        packet(seconds=25, gas_ratio=0.52, gas_raw=2130, rh=90.0)
+    )
+
+    assert "L1" in result["triggered_layers"]
+    assert result["event_label"] == "Humidity / thermal drift"
+
+
+def test_classifier_distinguishes_traffic_and_horn_with_traffic_precedence():
+    traffic = process(
+        packet(seconds=0, gas_ratio=0.7, noise_idx=70.0, noise_peak=75.0)
+    )
+    horn = process(
+        packet(
+            node_id="horn-node",
+            seconds=0,
+            gas_ratio=0.7,
+            noise_idx=50.0,
+            noise_peak=90.0,
+        )
+    )
+    overlapping = process(
+        packet(
+            node_id="overlap-node",
+            seconds=0,
+            gas_ratio=0.7,
+            noise_idx=70.0,
+            noise_peak=95.0,
+        )
+    )
+
+    assert traffic["event_label"] == "Heavy traffic"
+    assert horn["event_label"] == "Horn / siren / impulsive noise"
+    assert overlapping["event_label"] == "Heavy traffic"
