@@ -13,6 +13,7 @@ from sqlalchemy import (
     Index,
     String,
     UniqueConstraint,
+    event,
     text,
 )
 from sqlalchemy.dialects import mysql
@@ -145,6 +146,13 @@ engine = create_async_engine(_database_url(), pool_pre_ping=True, connect_args={
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 
+@event.listens_for(engine.sync_engine, "connect")
+def _set_session_timezone(dbapi_connection: Any, _connection_record: Any) -> None:
+    cursor = dbapi_connection.cursor()
+    cursor.execute("SET time_zone = '+00:00'")
+    cursor.close()
+
+
 def _utc_datetime(value: Any) -> datetime:
     if isinstance(value, str):
         try:
@@ -174,8 +182,12 @@ def normalize_reading(packet: dict[str, Any]) -> dict[str, Any]:
     values["ts"] = _utc_datetime(values["ts"])
     for field in NULLABLE_FIELDS:
         value = values[field]
-        if isinstance(value, float) and math.isnan(value):
-            values[field] = None
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            try:
+                if not math.isfinite(value):
+                    values[field] = None
+            except OverflowError:
+                values[field] = None
     return values
 
 

@@ -13,6 +13,7 @@ import aiomqtt
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from backend.alerts import (
     SUBSCRIBERS,
@@ -22,6 +23,7 @@ from backend.alerts import (
 from backend.db import Event, Reading, SessionLocal, dispose_engine, insert_reading
 from backend.detector import (
     initialize_detector,
+    last_live_ts,
     process_packet as detect_packet,
     save_detector_baseline,
 )
@@ -42,22 +44,46 @@ class ConnectionManager:
         self.active_connections.discard(websocket)
 
     async def broadcast(self, packet: dict[str, Any]) -> None:
+        message = json.dumps(packet, allow_nan=False)
         for websocket in tuple(self.active_connections):
             try:
-                await websocket.send_json(packet)
-            except (WebSocketDisconnect, RuntimeError):
+                await asyncio.wait_for(
+                    websocket.send_text(message),
+                    timeout=2.0,
+                )
+            except (asyncio.TimeoutError, OSError, WebSocketDisconnect, RuntimeError):
                 self.disconnect(websocket)
-                logger.info("Removed disconnected WebSocket client")
+                logger.info("Removed slow or disconnected WebSocket client")
 
 
 connections = ConnectionManager()
 
 
-def parse_batch(payload: bytes | str) -> list[dict[str, Any]]:
+def _reject_json_constant(value: str) -> None:
+    raise ValueError("non-finite JSON value {0} is not allowed".format(value))
+
+
+def _loads_json(payload: bytes | str) -> Any:
     try:
-        records = json.loads(payload)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise ValueError("batch payload must be valid JSON") from exc
+        return json.loads(payload, parse_constant=_reject_json_constant)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError("payload must be valid JSON without non-finite values") from exc
+
+
+def _parse_utc_timestamp(value: Any) -> datetime:
+    if not isinstance(value, str) or not value.endswith(("Z", "+00:00")):
+        raise ValueError("ts must be a timezone-aware ISO-8601 UTC timestamp")
+    try:
+        timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("ts must be a timezone-aware ISO-8601 UTC timestamp") from exc
+    if timestamp.tzinfo is None or timestamp.utcoffset() != timedelta(0):
+        raise ValueError("ts must be a timezone-aware ISO-8601 UTC timestamp")
+    return timestamp.astimezone(timezone.utc)
+
+
+def parse_batch(payload: bytes | str) -> list[dict[str, Any]]:
+    records = _loads_json(payload)
     if not isinstance(records, list) or not 1 <= len(records) <= 15:
         raise ValueError("batch payload must contain between 1 and 15 records")
     if any(not isinstance(record, dict) for record in records):
@@ -66,29 +92,30 @@ def parse_batch(payload: bytes | str) -> list[dict[str, Any]]:
 
 
 def _parse_object(payload: bytes | str) -> dict[str, Any]:
-    try:
-        record = json.loads(payload)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise ValueError("payload must be valid JSON") from exc
+    record = _loads_json(payload)
     if not isinstance(record, dict):
         raise ValueError("payload must be a JSON object")
     return record
 
 
-def _validate_node(record: dict[str, Any], topic_node: str) -> None:
-    if record.get("node_id") != topic_node:
+def _validate_node(record: dict[str, Any], topic_node: str) -> datetime:
+    node_id = record.get("node_id")
+    if not isinstance(node_id, str) or not node_id.strip():
+        raise ValueError("packet node_id must be a non-empty string")
+    if node_id != topic_node:
         raise ValueError("packet node_id must match its MQTT topic")
+    return _parse_utc_timestamp(record.get("ts"))
 
 
-async def process_packet(packet: dict[str, Any], backfill: bool = False) -> None:
-    detected = detect_packet(packet, backfill=backfill)
-    if detected.get("duplicate"):
-        return
-    await insert_reading(detected)
+async def _persist_packet(
+    detected: dict[str, Any],
+    backfill: bool,
+) -> Event | None:
+    event = None
     if not backfill and (
         detected["is_fault"] or detected["event_label"] != "Normal"
     ):
-        timestamp = datetime.fromisoformat(detected["ts"].replace("Z", "+00:00"))
+        timestamp = _parse_utc_timestamp(detected["ts"])
         event = Event(
             node_id=detected["node_id"],
             start_ts=timestamp.replace(tzinfo=None),
@@ -100,9 +127,65 @@ async def process_packet(packet: dict[str, Any], backfill: bool = False) -> None
             severity="high" if detected["is_fault"] else "medium",
             sim=detected["sim"],
         )
-        async with SessionLocal() as session:
-            async with session.begin():
+
+    async with SessionLocal() as session:
+        async with session.begin():
+            await insert_reading(detected, session=session)
+            if event is not None:
                 session.add(event)
+    return event
+
+
+async def _persist_with_retry(
+    detected: dict[str, Any],
+    backfill: bool,
+) -> Event | None:
+    delays = (0.2, 0.5)
+    for attempt in range(3):
+        try:
+            return await _persist_packet(detected, backfill)
+        except SQLAlchemyError:
+            if attempt == 2:
+                raise
+            logger.warning(
+                "Database persistence attempt %s/3 failed; retrying",
+                attempt + 1,
+                exc_info=True,
+            )
+            await asyncio.sleep(delays[attempt])
+    raise RuntimeError("database persistence retry loop exited unexpectedly")
+
+
+async def process_packet(packet: dict[str, Any], backfill: bool = False) -> None:
+    node_id = packet.get("node_id")
+    previous_live_ts = (
+        last_live_ts.get(node_id)
+        if not backfill and isinstance(node_id, str)
+        else None
+    )
+    detected = detect_packet(packet, backfill=backfill)
+    if detected.get("duplicate"):
+        return
+    live_timestamp = (
+        last_live_ts.get(node_id)
+        if not backfill and isinstance(node_id, str)
+        else None
+    )
+    try:
+        event = await _persist_with_retry(detected, backfill)
+    except SQLAlchemyError:
+        if (
+            live_timestamp is not None
+            and isinstance(node_id, str)
+            and last_live_ts.get(node_id) == live_timestamp
+        ):
+            if previous_live_ts is None:
+                last_live_ts.pop(node_id, None)
+            else:
+                last_live_ts[node_id] = previous_live_ts
+        raise
+
+    if event is not None:
         await dispatch_telegram_alert(
             detected,
             severity=event.severity,
@@ -122,6 +205,7 @@ async def handle_mqtt_message(topic: str, payload: bytes | str) -> None:
     if message_type == "status":
         try:
             status = _parse_object(payload)
+            _validate_node(status, topic_node)
         except ValueError as exc:
             logger.warning("Ignoring invalid status on %s: %s", topic, exc)
             return
@@ -132,11 +216,19 @@ async def handle_mqtt_message(topic: str, payload: bytes | str) -> None:
     if message_type == "data":
         try:
             packet = _parse_object(payload)
-            _validate_node(packet, topic_node)
+            timestamp = _validate_node(packet, topic_node)
         except ValueError as exc:
             logger.warning("Ignoring invalid telemetry on %s: %s", topic, exc)
             return
-        await process_packet(packet)
+        backfill = (
+            datetime.now(timezone.utc) - timestamp
+        ).total_seconds() > 30
+        if backfill:
+            logger.warning(
+                "Treating stale telemetry from node %s as backfill",
+                topic_node,
+            )
+        await process_packet(packet, backfill=backfill)
         return
 
     if message_type == "batch":
@@ -173,7 +265,11 @@ def _mqtt_client() -> aiomqtt.Client:
         raise ValueError("MQTT_PORT must be an integer") from exc
     if not 1 <= port <= 65535:
         raise ValueError("MQTT_PORT must be between 1 and 65535")
-    tls_context = ssl.create_default_context() if _env_bool("MQTT_TLS") else None
+    tls_context = (
+        ssl.create_default_context()
+        if _env_bool("MQTT_TLS") or port == 8883
+        else None
+    )
     return aiomqtt.Client(
         hostname=os.getenv("MQTT_HOST", "localhost"),
         port=port,
@@ -186,12 +282,46 @@ def _mqtt_client() -> aiomqtt.Client:
 
 
 async def run_mqtt_subscriber() -> None:
-    async with _mqtt_client() as client:
-        await client.subscribe("city/+/data", qos=1)
-        await client.subscribe("city/+/batch", qos=1)
-        await client.subscribe("city/+/status", qos=1)
-        async for message in client.messages:
-            await handle_mqtt_message(str(message.topic), message.payload)
+    while True:
+        try:
+            async with _mqtt_client() as client:
+                await client.subscribe("city/+/data", qos=1)
+                await client.subscribe("city/+/batch", qos=1)
+                await client.subscribe("city/+/status", qos=1)
+                app.state.mqtt_connected = True
+                async for message in client.messages:
+                    app.state.last_message_ts = (
+                        datetime.now(timezone.utc)
+                        .isoformat()
+                        .replace("+00:00", "Z")
+                    )
+                    try:
+                        await handle_mqtt_message(
+                            str(message.topic),
+                            message.payload,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception(
+                            "Ignoring failed MQTT message on %s",
+                            message.topic,
+                        )
+        except asyncio.CancelledError:
+            app.state.mqtt_connected = False
+            logger.info("MQTT subscriber cancelled during shutdown")
+            raise
+        except (aiomqtt.MqttError, OSError, asyncio.TimeoutError):
+            app.state.mqtt_connected = False
+            logger.warning(
+                "MQTT connection or message stream failed; reconnecting in 3 seconds",
+                exc_info=True,
+            )
+            await asyncio.sleep(3)
+        else:
+            app.state.mqtt_connected = False
+            logger.warning("MQTT message stream ended; reconnecting in 3 seconds")
+            await asyncio.sleep(3)
 
 
 async def poll_telegram_subscribers() -> None:
@@ -236,11 +366,26 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+app.state.mqtt_connected = False
+app.state.last_message_ts = None
 
 
 @app.get("/api/health")
-async def health() -> dict[str, str]:
-    return {"status": "ok"}
+async def health() -> dict[str, Any]:
+    db_ok = False
+    try:
+        async with SessionLocal() as session:
+            await session.execute(select(1))
+        db_ok = True
+    except SQLAlchemyError:
+        logger.warning("Database health check failed", exc_info=True)
+    mqtt_connected = bool(app.state.mqtt_connected)
+    return {
+        "status": "ok" if db_ok and mqtt_connected else "degraded",
+        "db": db_ok,
+        "mqtt_connected": mqtt_connected,
+        "last_message_ts": app.state.last_message_ts,
+    }
 
 
 @app.get("/api/config")
