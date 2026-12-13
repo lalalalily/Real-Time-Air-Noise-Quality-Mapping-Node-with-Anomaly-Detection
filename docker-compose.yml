@@ -46,6 +46,7 @@ services:
       - private
 
   app:
+    image: app:latest
     build: .
     command: ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
@@ -64,6 +65,7 @@ services:
       - private
 
   simulator:
+    image: simulator:latest
     build: .
     command: ["python", "sim.py", "--speed", "${SIM_SPEED:-1}"]
     profiles: ["sim"]
