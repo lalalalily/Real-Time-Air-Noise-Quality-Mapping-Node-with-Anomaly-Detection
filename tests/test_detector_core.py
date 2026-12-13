@@ -72,6 +72,27 @@ def test_backfill_does_not_change_live_dedup_or_detection_state():
     assert live["triggered_layers"] == ""
 
 
+def test_zero_layer_rush_hour_noise_and_gas_stays_normal():
+    result = process(
+        packet(
+            seconds=0,
+            gas_ratio=0.7,
+            noise_idx=70.0,
+            noise_peak=75.0,
+        )
+    )
+
+    assert result["triggered_layers"] == ""
+    assert result["event_label"] == "Normal"
+
+
+def test_l0_fault_still_classifies_as_hardware_fault():
+    result = process(packet(seconds=0, gas_raw=0))
+
+    assert result["triggered_layers"] == "L0"
+    assert result["event_label"] == "Hardware / sensor fault"
+
+
 def test_flatline_fault_does_not_mask_other_sensor_rules():
     result = None
     for second in range(0, 50, 5):
@@ -168,25 +189,37 @@ def test_slow_gas_drift_with_high_humidity_is_suppressed():
 
 def test_sharp_gas_spike_with_high_humidity_is_not_suppressed():
     process(packet(seconds=0, gas_ratio=0.70, gas_raw=2867, rh=90.0))
-    result = process(
-        packet(seconds=5, gas_ratio=0.45, gas_raw=1843, rh=90.0)
-    )
+    result = None
+    for second in (5, 10, 15):
+        result = process(
+            packet(seconds=second, gas_ratio=0.45, gas_raw=1843, rh=90.0)
+        )
 
+    assert result is not None
     assert result["event_label"] == "Combustion / chemical fumes"
 
 
 def test_gas_anomaly_without_drift_context_is_not_suppressed():
     process(packet(seconds=0, gas_ratio=0.70, gas_raw=2867, rh=60.0))
-    result = process(
-        packet(seconds=5, gas_ratio=0.52, gas_raw=2130, rh=60.0)
-    )
+    result = None
+    for second in (5, 10, 15):
+        result = process(
+            packet(seconds=second, gas_ratio=0.52, gas_raw=2130, rh=60.0)
+        )
 
+    assert result is not None
     assert result["event_label"] == "Combustion / chemical fumes"
 
 
 def test_classifier_distinguishes_traffic_and_horn_with_traffic_precedence():
     traffic = process(
-        packet(seconds=0, gas_ratio=0.7, noise_idx=70.0, noise_peak=75.0)
+        packet(
+            seconds=0,
+            gas_ratio=0.7,
+            noise_idx=70.0,
+            noise_peak=75.0,
+            edge_alert=True,
+        )
     )
     horn = process(
         packet(
@@ -195,6 +228,7 @@ def test_classifier_distinguishes_traffic_and_horn_with_traffic_precedence():
             gas_ratio=0.7,
             noise_idx=50.0,
             noise_peak=90.0,
+            edge_alert=True,
         )
     )
     overlapping = process(
@@ -204,6 +238,7 @@ def test_classifier_distinguishes_traffic_and_horn_with_traffic_precedence():
             gas_ratio=0.7,
             noise_idx=70.0,
             noise_peak=95.0,
+            edge_alert=True,
         )
     )
 

@@ -720,6 +720,8 @@ def process_packet(
             is_fault=is_fault,
             is_anomaly=event_label != "Normal" or bool(l1_channels or l2_layers or l3_layers),
         )
+        if not triggered_layers:
+            event_label = "Normal"
 
     result = dict(packet)
     result.update(

@@ -11,7 +11,7 @@ from sqlalchemy.dialects import mysql
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from backend import main
+from backend import detector, main
 from backend.db import (
     Reading,
     _database_url,
@@ -20,6 +20,23 @@ from backend.db import (
     reading_insert_statement,
 )
 from backend.detector import last_live_ts, reset_detector_state
+
+
+class RecordingSession:
+    def __init__(self, events):
+        self.events = events
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, _exc_type, _exc, _traceback):
+        return False
+
+    def begin(self):
+        return self
+
+    def add(self, event):
+        self.events.append(event)
 
 
 def sample_packet(**overrides):
@@ -46,6 +63,38 @@ def sample_packet(**overrides):
     }
     packet.update(overrides)
     return packet
+
+
+def _process_packet_at_timestamp(packet, backfill=False):
+    timestamp = datetime.fromisoformat(packet["ts"].replace("Z", "+00:00"))
+    return detector.process_packet(
+        packet,
+        now=timestamp + timedelta(seconds=1),
+        backfill=backfill,
+    )
+
+
+def _patch_packet_side_effects(monkeypatch):
+    events = []
+    alerts = []
+    broadcasts = []
+    session = RecordingSession(events)
+
+    async def insert_reading(_detected, session=None):
+        return None
+
+    async def capture_alert(detected, severity, backfill=False):
+        alerts.append((detected, severity, backfill))
+
+    async def capture_broadcast(detected):
+        broadcasts.append(detected)
+
+    monkeypatch.setattr(main, "SessionLocal", lambda: session)
+    monkeypatch.setattr(main, "insert_reading", insert_reading)
+    monkeypatch.setattr(main, "dispatch_telegram_alert", capture_alert)
+    monkeypatch.setattr(main.connections, "broadcast", capture_broadcast)
+    monkeypatch.setattr(main, "detect_packet", _process_packet_at_timestamp)
+    return events, alerts, broadcasts
 
 
 def test_nullable_sensor_and_location_values_are_preserved():
@@ -161,6 +210,54 @@ def test_stale_live_data_is_persisted_as_backfill_without_live_side_effects(
     assert last_live_ts == {}
     assert alerts == []
     assert broadcasts == []
+
+
+def test_zero_layer_packet_creates_no_event_or_alert(monkeypatch):
+    reset_detector_state()
+    events, alerts, broadcasts = _patch_packet_side_effects(monkeypatch)
+    packet = sample_packet(
+        ts="2026-12-13T08:00:00Z",
+        gas_ratio=0.7,
+        gas_raw=round(0.7 * 4095),
+        noise_idx=70.0,
+        noise_peak=75.0,
+    )
+
+    asyncio.run(main.process_packet(packet))
+
+    assert events == []
+    assert alerts == []
+    assert broadcasts[0]["triggered_layers"] == ""
+    assert broadcasts[0]["event_label"] == "Normal"
+
+
+def test_l1_breach_still_creates_event_and_dispatches_alert(monkeypatch):
+    reset_detector_state()
+    events, alerts, _broadcasts = _patch_packet_side_effects(monkeypatch)
+    start = datetime(2026, 12, 13, 8, 0, tzinfo=timezone.utc)
+
+    for second in (0, 5, 10):
+        timestamp = (start + timedelta(seconds=second)).isoformat().replace(
+            "+00:00", "Z"
+        )
+        packet = sample_packet(
+            node_id="l1-node",
+            seq=second // 5,
+            ts=timestamp,
+            mode="stationary",
+            gas_ratio=0.52,
+            gas_raw=round(0.52 * 4095),
+            rh=60.0,
+            noise_idx=40.0,
+            noise_peak=60.0,
+        )
+        asyncio.run(main.process_packet(packet))
+
+    assert len(events) == 1
+    assert events[0].event_label == "Combustion / chemical fumes"
+    assert "L1" in events[0].triggered_layers
+    assert len(alerts) == 1
+    assert alerts[0][0]["event_label"] == "Combustion / chemical fumes"
 
 
 def test_database_retry_exhaustion_rolls_back_live_dedup(monkeypatch):

@@ -136,6 +136,7 @@ CREATE TABLE IF NOT EXISTS events (
 - **L5 — Spatial Neighbor Check (`sim == True` only, in-memory Haversine):**
     - Neighbor radius: **`650 m`** (captures orthogonal `423–445 m` and diagonal `614 m` grid neighbors).
     - Compare **baseline-normalized residuals** ($r_i = x_i - \text{node\_median}_i$) against the IDW-weighted residual of neighbors within `650 m` ($w_i = 1 / d_i^2$, with noise interpolated in the energy domain: $10 \log_{10}(\sum w_i 10^{L_i/10} / \sum w_i)$). Single-node residual spike = fault; multi-neighbor residual shift = real plume.
+    - With one valid neighbor, an unsupported target residual spike is classified as a fault; an aligned residual can indicate a shared shift. With two or more valid neighbors, at least two must support the IDW residual shift for plume classification.
 
 ---
 
@@ -144,11 +145,13 @@ CREATE TABLE IF NOT EXISTS events (
 Evaluate in strict order from top to bottom:
 
 1. **`Hardware / sensor fault`:** L0 fault triggered (or L5 single-node fault on simulated nodes).
-2. **`Humidity / thermal drift` (suppressed):** L1–L4 triggered on `gas_ratio` alone while `rh > 85.0` or 5-min `temp` rise `> 3.0 °C`, and `abs(delta_gas_5m) < 0.15`.
+2. **`Humidity / thermal drift` (suppressed):** L1–L4 triggered on `gas_ratio` alone while `rh > 85.0` or 5-min `temp` rise `> 3.0 °C`, and `abs(delta_gas_5m) < 0.15`. An active multivariate L4 trigger blocks this gas-only suppression.
 3. **`Combustion / chemical fumes`:** `gas_ratio` anomalous (`< 0.55` or L2/L3 drop) AND `noise_idx < 70.0`.
 4. **`Heavy traffic`:** `noise_idx > 68.0` AND `gas_ratio < 0.78` AND `7 <= baku_hour <= 21`.
 5. **`Horn / siren / impulsive noise`:** `noise_peak > 80.0` AND `(noise_peak - noise_idx) >= 20.0` AND `gas_ratio >= 0.65`.
 6. **`General multivariate anomaly`:** L4 triggered (3-packet sustained or L2/L3 corroborated) without matching rules 1–5.
+
+Before applying this precedence, at least one detector layer (`L0`–`L5`) must have fired. If none fired, the reading is `Normal` and no event or Telegram alert is emitted.
 
 ---
 
