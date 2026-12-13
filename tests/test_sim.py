@@ -1,10 +1,16 @@
+import asyncio
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import random
 import re
 import sys
+from types import SimpleNamespace
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import sim
 
 from sim import (
     NODE_COUNT,
@@ -108,3 +114,41 @@ def test_packets_have_utc_timestamps_and_schema_fields():
     assert packet["schema_version"] == 1
     assert isinstance(packet["seq"], int)
     assert packet["gas_raw"] == round(packet["gas_ratio"] * 4095)
+
+
+@pytest.mark.parametrize(
+    ("mqtt_port", "mqtt_tls"),
+    [("8883", "false"), ("1883", "true")],
+)
+def test_run_live_enables_tls_for_secure_port_or_flag(
+    monkeypatch, mqtt_port, mqtt_tls
+):
+    captured = {}
+
+    class FakeClient:
+        def __init__(self, **options):
+            captured["options"] = options
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, _exc_type, _exc, _traceback):
+            return False
+
+        async def publish(self, *_args, **_kwargs):
+            return None
+
+    async def stop_after_one_step(_delay):
+        raise asyncio.CancelledError
+
+    monkeypatch.setitem(sys.modules, "aiomqtt", SimpleNamespace(Client=FakeClient))
+    monkeypatch.setenv("MQTT_HOST", "localhost")
+    monkeypatch.setenv("MQTT_PORT", mqtt_port)
+    monkeypatch.setenv("MQTT_TLS", mqtt_tls)
+    monkeypatch.setattr(sim.ssl, "create_default_context", lambda: "tls-context")
+    monkeypatch.setattr(sim.asyncio, "sleep", stop_after_one_step)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(sim.run_live(1.0))
+
+    assert captured["options"]["tls_context"] == "tls-context"

@@ -13,6 +13,14 @@ import ssl
 from typing import Iterator
 from zoneinfo import ZoneInfo
 
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    load_dotenv = None
+
+if load_dotenv is not None:
+    load_dotenv()
+
 
 UTC = timezone.utc
 BAKU = ZoneInfo("Asia/Baku")
@@ -307,7 +315,11 @@ async def run_live(speed: float) -> None:
         raise ValueError("MQTT_PORT must be an integer") from exc
     if not 1 <= port <= 65535:
         raise ValueError("MQTT_PORT must be between 1 and 65535")
-    tls_context = ssl.create_default_context() if env_bool("MQTT_TLS") else None
+    tls_context = (
+        ssl.create_default_context()
+        if env_bool("MQTT_TLS") or port == 8883
+        else None
+    )
     client_options = {
         "hostname": host,
         "port": port,

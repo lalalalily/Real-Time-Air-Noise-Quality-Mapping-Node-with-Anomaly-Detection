@@ -314,17 +314,17 @@ def _l5_result(
                 else neighbor[channel] > scales[channel]
             )
         ]
-        if len(supported) >= 2:
+        weighted_neighbors = [
+            (distance, neighbor[channel])
+            for distance, neighbor in neighbors
+            if channel in neighbor and distance > 1e-6
+        ]
+        if len(supported) >= 2 and len(weighted_neighbors) >= 2:
             weights = [
                 1.0 / (distance * distance)
-                for distance, neighbor in neighbors
-                if channel in neighbor
+                for distance, _ in weighted_neighbors
             ]
-            values = [
-                neighbor[channel]
-                for _, neighbor in neighbors
-                if channel in neighbor
-            ]
+            values = [value for _, value in weighted_neighbors]
             if channel == "noise_idx":
                 weighted_residual = 10.0 * math.log10(
                     sum(weight * 10.0 ** (value / 10.0) for weight, value in zip(weights, values))
@@ -380,9 +380,12 @@ def _packet_timestamp(value: Any) -> datetime:
             value = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError as exc:
             raise ValueError("ts must be an ISO-8601 UTC timestamp") from exc
-    if not isinstance(value, datetime) or value.tzinfo is None:
+    if not isinstance(value, datetime):
         raise ValueError("ts must be an ISO-8601 UTC timestamp")
-    if value.utcoffset() != timedelta(0):
+    offset = value.utcoffset()
+    if value.tzinfo is None or offset is None:
+        raise ValueError("ts must be an ISO-8601 UTC timestamp")
+    if offset != timedelta(0):
         raise ValueError("ts must be an ISO-8601 UTC timestamp")
     return value.astimezone(UTC)
 
@@ -654,7 +657,10 @@ def process_packet(
             packet,
             timestamp,
             corroborated=bool(l2_layers or l3_layers),
-            valid=not faulty_channels,
+            valid=not any(
+                channel in faulty_channels
+                for channel in ("gas_ratio", "noise_idx", "temp", "rh")
+            ),
         )
         l5_fault, l5_plume = _l5_result(packet, timestamp)
         if l5_fault:

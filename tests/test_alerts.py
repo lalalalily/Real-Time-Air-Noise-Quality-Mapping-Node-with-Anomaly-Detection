@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 
 import httpx
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -52,6 +53,7 @@ class FakeClient:
     get_calls = []
     updates = {"ok": True, "result": []}
     post_status_by_chat = {}
+    post_error_by_chat = {}
 
     def __init__(self, timeout):
         self.timeout = timeout
@@ -69,6 +71,9 @@ class FakeClient:
     async def post(self, url, json):
         chat_id = str(json["chat_id"])
         self.sent.append((url, json))
+        error = self.post_error_by_chat.get(chat_id)
+        if error is not None:
+            raise error
         status = self.post_status_by_chat.get(chat_id, 200)
         return FakeResponse(status_code=status)
 
@@ -78,6 +83,7 @@ def setup_dispatch(monkeypatch, tmp_path):
     FakeClient.get_calls = []
     FakeClient.updates = {"ok": True, "result": []}
     FakeClient.post_status_by_chat = {}
+    FakeClient.post_error_by_chat = {}
     alerts._last_alert_at.clear()
     monkeypatch.setattr(alerts.httpx, "AsyncClient", FakeClient)
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token")
@@ -238,6 +244,45 @@ def test_alert_cooldown_deduplicates_for_300_seconds(monkeypatch, tmp_path):
     assert len(FakeClient.sent) == 2
 
 
+@pytest.mark.parametrize("previous_alert_at", [None, 700.0])
+def test_failed_alert_rolls_back_tentative_cooldown(
+    monkeypatch, tmp_path, previous_alert_at
+):
+    registry = setup_dispatch(monkeypatch, tmp_path)
+    key = ("hero-01", "General multivariate anomaly")
+    if previous_alert_at is not None:
+        alerts._last_alert_at[key] = previous_alert_at
+    FakeClient.post_error_by_chat = {
+        "test-chat": httpx.ConnectError(
+            "network unavailable",
+            request=httpx.Request("POST", "https://api.telegram.org/test"),
+        )
+    }
+
+    failed = asyncio.run(
+        alerts.dispatch_telegram_alert(
+            sample_packet(), "medium", registry=registry
+        )
+    )
+
+    assert failed is False
+    if previous_alert_at is None:
+        assert key not in alerts._last_alert_at
+    else:
+        assert alerts._last_alert_at[key] == previous_alert_at
+
+    FakeClient.post_error_by_chat = {}
+    retried = asyncio.run(
+        alerts.dispatch_telegram_alert(
+            sample_packet(), "medium", registry=registry
+        )
+    )
+
+    assert retried is True
+    assert alerts._last_alert_at[key] == 1000.0
+    assert len(FakeClient.sent) == 2
+
+
 def test_blank_credentials_are_clean_noop(monkeypatch, tmp_path):
     registry = setup_dispatch(monkeypatch, tmp_path)
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "")
@@ -358,6 +403,12 @@ def test_broadcast_removes_blocked_chat_and_continues(monkeypatch, tmp_path):
         "503",
     ]
     assert registry.subscribers == {"501", "503"}
+    assert (
+        alerts._last_alert_at[
+            ("hero-01", "General multivariate anomaly")
+        ]
+        == 1000.0
+    )
 
 
 def test_environment_chat_ids_are_merged_with_persisted_subscribers(

@@ -349,20 +349,28 @@ async def dispatch_telegram_alert(
         logger.info("Skipping duplicate alert for node %s event %s", *key)
         return False
 
-    _last_alert_at[key] = now
     message = format_alert_message(packet, severity)
-    sent = False
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        for chat_id in chat_ids:
-            try:
-                await _send_message(client, token, chat_id, message)
-                sent = True
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code == 403:
-                    registry.remove(chat_id)
-                logger.warning("Telegram alert failed for chat %s: %s", chat_id, exc)
-            except httpx.HTTPError:
-                logger.exception("Telegram alert failed for chat %s", chat_id)
+    previous_alert_at = last_sent
+    _last_alert_at[key] = now
+    sent = 0
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            for chat_id in chat_ids:
+                try:
+                    await _send_message(client, token, chat_id, message)
+                    sent += 1
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code == 403:
+                        registry.remove(chat_id)
+                    logger.warning("Telegram alert failed for chat %s: %s", chat_id, exc)
+                except httpx.HTTPError:
+                    logger.exception("Telegram alert failed for chat %s", chat_id)
+    finally:
+        if sent == 0 and _last_alert_at.get(key) == now:
+            if previous_alert_at is None:
+                _last_alert_at.pop(key, None)
+            else:
+                _last_alert_at[key] = previous_alert_at
     if sent:
         logger.info("Sent Telegram alert for node %s to active subscribers", key[0])
-    return sent
+    return sent > 0

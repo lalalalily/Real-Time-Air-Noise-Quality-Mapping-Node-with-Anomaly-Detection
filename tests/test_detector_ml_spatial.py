@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 
 import numpy as np
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -154,6 +155,40 @@ def test_l4_uses_calibrated_threshold_and_three_packet_persistence(tmp_path):
     assert "L4" in after_three["triggered_layers"]
 
 
+def test_packet_timestamp_rejects_naive_iso_timestamp():
+    with pytest.raises(ValueError, match="ISO-8601 UTC"):
+        detector._packet_timestamp("2026-12-13T04:00:00")
+
+
+def test_l4_evaluates_environmental_channels_when_mobile_gps_fails():
+    class LowScoreModel:
+        def __init__(self):
+            self.calls = 0
+
+        def decision_function(self, _features):
+            self.calls += 1
+            return np.asarray([-1.0])
+
+    model = LowScoreModel()
+    detector._l4_model = model
+    detector._l4_score_threshold = 0.0
+    mobile = packet(
+        "mobile-node",
+        mode="mobile",
+        fix=False,
+        lat=None,
+        lon=None,
+        sim=False,
+        edge_alert=True,
+    )
+
+    result = detector.process_packet(mobile, now=START)
+
+    assert model.calls == 1
+    assert "L4" in result["triggered_layers"]
+    assert result["event_label"] == "Hardware / sensor fault"
+
+
 def _prime_spatial_nodes():
     for node_id in ("sim-00", "sim-01", "sim-04"):
         prime_baseline(node_id)
@@ -195,3 +230,38 @@ def test_l5_distinguishes_single_node_fault_from_neighbor_plume():
 
     assert plume["is_fault"] is False
     assert "L5" in plume["triggered_layers"]
+
+
+def test_l5_handles_colocated_neighbors_without_zero_distance_weights():
+    prime_baseline("sim-00")
+    co_located = {
+        "timestamp": START,
+        "lat": 40.5897,
+        "lon": 49.6686,
+        "residuals": {"noise_idx": 20.0},
+    }
+    detector._spatial_history["sim-01"] = dict(co_located)
+    detector._spatial_history["sim-02"] = dict(co_located)
+
+    is_fault, is_plume = detector._l5_result(
+        packet("sim-00", noise_idx=60.5),
+        START,
+    )
+
+    assert is_fault is True
+    assert is_plume is False
+
+
+def test_l5_residuals_use_each_nodes_own_baseline():
+    prime_baseline("sim-00")
+    prime_baseline("sim-01")
+    detector._l3_baselines[("sim-01", 8, True)]["noise_idx"] = deque(
+        [59.9, 60.1] * 30,
+        maxlen=detector.L3_WINDOW_SIZE,
+    )
+
+    detector._l5_result(packet("sim-00", noise_idx=60.5), START)
+    detector._l5_result(packet("sim-01", noise_idx=60.5), START)
+
+    assert detector._spatial_history["sim-00"]["residuals"]["noise_idx"] == 20.0
+    assert detector._spatial_history["sim-01"]["residuals"]["noise_idx"] == 0.5

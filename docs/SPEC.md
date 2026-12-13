@@ -32,8 +32,9 @@
 }
 ```
 
-- `ts`: Strict UTC ISO-8601 (`Z` suffix).
+- `ts`: UTC ISO-8601 with a `Z` suffix or `+00:00` offset; naive timestamps are rejected.
 - **Nullable fields:** `lat` and `lon` (when `fix == false`), plus all sensor channels (`gas_raw`, `gas_ratio`, `temp`, `rh`, `noise_idx`, `noise_peak`, `noise_hits`) when a sensor fails (`NaN` serialized as `null`).
+- `gas_ratio` is consumed as a telemetry value; this software stack does not calculate a physical `$R_0$` or derive `gas_ratio` from `gas_raw`. The simulator synthesizes the ratio and converts it to raw ADC counts as `gas_raw = round(gas_ratio * 4095)`.
 - **Excluded fields:** Barometric pressure (`pres`) and particulate matter (`pm*`) do not exist in this build.
 
 ---
@@ -42,10 +43,10 @@
 
 Four services run on a private Docker bridge network in `docker-compose.yml`:
 
-1. **`mosquitto` (`eclipse-mosquitto:2.0`):** Port `1883:1883`, gated under `profiles: ["local-broker"]`. Container entrypoint generates `/mosquitto/config/pwfile` via `mosquitto_passwd -b -c /mosquitto/config/pwfile "$MQTT_USER" "$MQTT_PASS"` before starting `mosquitto -c /mosquitto/config/mosquitto.conf` (`allow_anonymous false`, `password_file /mosquitto/config/pwfile`). `mosquitto/pwfile` is gitignored.
-2. **`db` (`mysql:8.4`):** Launched with `command: ["--default-time-zone=+00:00"]`, `expose: ["3306"]` (never publish port `3306` to the host), mounting `mysqldata:/var/lib/mysql` and `./db/init.sql`, with a `mysqladmin ping` healthcheck.
-3. **`app` (Python 3.11+ FastAPI):** Port `8000:8000`, `TZ=UTC`, loading `.env`, mounting `./data:/app/data`, depending on healthy `db`.
-4. **`simulator` (same image as `app`):** Runs `python sim.py --speed ${SIM_SPEED:-1}`, mounting `./data:/app/data`, gated under `profiles: ["sim"]`.
+1. **`mosquitto` (`eclipse-mosquitto:2.0`):** Port `1883:1883`, gated under `profiles: ["local-broker"]`, with `restart: unless-stopped`. Container entrypoint generates `/mosquitto/config/pwfile` via `mosquitto_passwd -b -c /mosquitto/config/pwfile "$MQTT_USER" "$MQTT_PASS"` before starting `mosquitto -c /mosquitto/config/mosquitto.conf` (`allow_anonymous false`, `password_file /mosquitto/config/pwfile`). Persistence uses the named `mosquitto_data:/mosquitto/data` volume and queues up to `10,000` messages. The broker healthcheck authenticates using `MQTT_USER` and `MQTT_PASS`; `mosquitto/pwfile` is gitignored.
+2. **`db` (`mysql:8.4`):** Launched with `command: ["--default-time-zone=+00:00"]`, `expose: ["3306"]` (never publish port `3306` to the host), mounting `mysqldata:/var/lib/mysql` and `./db/init.sql`, with a `mysqladmin ping` healthcheck and `restart: unless-stopped`.
+3. **`app` (Python 3.11+ FastAPI):** Port `8000:8000`, `TZ=UTC`, loading `.env`, mounting `./data:/app/data`, depending on healthy `db`, with `restart: unless-stopped`.
+4. **`simulator` (same image as `app`):** Runs `python sim.py --speed ${SIM_SPEED:-1}`, mounting `./data:/app/data`, gated under `profiles: ["sim"]`; it has no restart policy.
 
 - **Local Bench / Simulator Mode:** Start with `docker compose --profile local-broker --profile sim up -d` and set `MQTT_HOST=mosquitto`, `MQTT_PORT=1883`, `MQTT_TLS=false` in `.env`.
 - **Outdoor Walking Mode:** Point `.env` (`MQTT_HOST`, `MQTT_PORT=8883`, `MQTT_TLS=true`, `MQTT_USER`, `MQTT_PASS`) to an internet-reachable cloud MQTT broker (such as HiveMQ Cloud Serverless or a VPS) so the ESP32 on a phone hotspot and the backend share connectivity. Expose the dashboard via VPS or HTTPS tunnel and add that origin to Google Maps HTTP referrers.
@@ -160,17 +161,19 @@ Evaluate in strict order from top to bottom:
 - `GET /api/history`: Returns UTC time-bucketed telemetry for the 24-hour replay slider.
 - **Google Maps JS API:** Load via `google.maps.importLibrary("maps")` and `google.maps.importLibrary("marker")`. Render nodes with `AdvancedMarkerElement`, mobile GPS trails as consecutive two-point `google.maps.Polyline` segments, and the `75 m x 75 m` IDW heatmap (masked beyond `650 m`) as GeoJSON `Polygon` features via `map.data` (do NOT use `HeatmapLayer`).
 
-### Telegram Notifications (`backend/notifier.py`)
+### Telegram Notifications (`backend/alerts.py`)
 
 - Send async Telegram Bot API (`sendMessage`) alerts via `httpx` using `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
 - Suppress alerts when `ALERT_SIM=false` (default) for `sim == True` nodes, during `backfill=True`, or on duplicate packets.
 - Enforce an in-memory 5-minute cooldown per `(node_id, event_label)` pair.
+- Persisted event severity is `high` for faults and `medium` for non-fault, non-`Normal` events; normal readings do not create alert events. The message renderer maps `high`/`critical` to red, `medium`/`warning` to orange, `low`/`info` to yellow, and unknown severities to white; current event creation emits only `high` and `medium`.
 
 ### City Simulator (`sim.py`)
 
 - **Grid:** 12 nodes (`sim-00`..`sim-11`) in a `4 x 3` grid (`lat = round(40.5897 + 0.004 * (i // 4), 5)`, `lon = round(49.6686 + 0.005 * (i % 4), 5)`).
 - **Zones (`i % 4`):** `highway (0.80, 68)`, `industrial (0.75, 62)`, `residential (0.95, 42)`, `park (1.00, 28)`.
 - **Virtual clock & curves:** Advance a virtual UTC clock by `5 s` per step regardless of `--speed` wall-clock sleep (`5.0 / speed`). Compute `08:30` and `18:00` rush-hour Gaussian peaks in `ZoneInfo("Asia/Baku")`. Scale `gas_raw` for the 1:1 voltage divider (`0–2.50 V` mapped to `0–4095`), and enforce `noise_peak >= noise_idx` on bursts.
+- **Gas-ratio synthesis:** Start from the zone `base_gas_ratio`, subtract `0.08 * rush_intensity`, add Gaussian noise with standard deviation `0.012`, and clamp to `[0, 1]`; event profiles then override combustion (`Uniform(0.38, 0.52)`) and heavy-traffic (`Uniform(0.65, 0.77)`) ratios or floor horn-event ratios at `0.70`. No physical `$R_0$` sensor calculation is implemented by the simulator.
 - **Datasets:**
     - Training (7 full days, Mon–Sun): `python sim.py dataset --days 7 --start 2026-11-23T00:00:00Z --seed 100 --events 0 --out data/train_data.jsonl`
     - Evaluation (1 day, 50 seeded events): `python sim.py dataset --days 1 --start 2026-12-01T00:00:00Z --seed 42 --events 50 --out data/test_data.jsonl --labels data/test_labels.json`
