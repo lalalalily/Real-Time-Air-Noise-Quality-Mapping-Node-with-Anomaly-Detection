@@ -81,6 +81,25 @@ def test_noise_peak_is_at_least_noise_index_during_bursts():
     assert packet["noise_peak"] - packet["noise_idx"] >= 20
 
 
+@pytest.mark.parametrize("node_index", [3, 7, 11])
+def test_park_clean_air_has_adc_headroom(node_index):
+    class ZeroNoise:
+        @staticmethod
+        def gauss(_mean, _standard_deviation):
+            return 0.0
+
+    packet = make_packet(
+        node_index,
+        datetime(2026, 12, 1, tzinfo=timezone.utc),
+        1,
+        ZeroNoise(),
+    )
+
+    assert packet["gas_ratio"] == 1.0
+    assert packet["gas_raw"] == 3276
+    assert packet["gas_raw"] < 4095
+
+
 def test_packets_have_utc_timestamps_and_schema_fields():
     packet = make_packet(
         5,
@@ -113,7 +132,9 @@ def test_packets_have_utc_timestamps_and_schema_fields():
     } == packet.keys()
     assert packet["schema_version"] == 1
     assert isinstance(packet["seq"], int)
-    assert packet["gas_raw"] == round(packet["gas_ratio"] * 4095)
+    gas_voltage = min(2.50, max(0.0, packet["gas_ratio"] * 2.00))
+    expected_gas_raw = round((gas_voltage / 2.50) * 4095)
+    assert abs(packet["gas_raw"] - expected_gas_raw) <= 1
 
 
 @pytest.mark.parametrize(

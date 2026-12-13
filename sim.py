@@ -116,7 +116,7 @@ def make_packet(
             rh = rng.uniform(25.0, 45.0)
             noise_idx = min(noise_idx, 65.0)
 
-    gas_voltage = gas_ratio * 2.50
+    gas_voltage = min(2.50, max(0.0, gas_ratio * 2.00))
     gas_raw = round((gas_voltage / 2.50) * 4095)
     noise_idx = round(noise_idx, 2)
     noise_peak = max(noise_idx, round(noise_idx + abs(rng.gauss(0, 3.0)), 2))

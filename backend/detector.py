@@ -26,7 +26,7 @@ SENSOR_CHANNELS = (
     "noise_peak",
     "noise_hits",
 )
-ROLLING_CHANNELS = ("gas_ratio", "noise_idx", "temp")
+ROLLING_CHANNELS = ("gas_ratio", "noise_idx", "noise_peak", "temp")
 L1_THRESHOLDS = {
     "gas_ratio": ("gas_ratio", lambda value: value < 0.55),
     "noise_idx": ("noise_idx", lambda value: value > 75.0),
@@ -263,13 +263,13 @@ def _haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> flo
 
 def _l5_result(
     packet: dict[str, Any], timestamp: datetime
-) -> tuple[bool, bool]:
+) -> tuple[bool, bool, set[str]]:
     if packet.get("sim") is not True:
-        return False, False
+        return False, False, set()
     lat = _finite_number(packet.get("lat"))
     lon = _finite_number(packet.get("lon"))
     if lat is None or lon is None:
-        return False, False
+        return False, False, set()
 
     node_id = packet["node_id"]
     residuals: dict[str, float] = {}
@@ -296,6 +296,7 @@ def _l5_result(
 
     is_fault = False
     is_plume = False
+    anomalous_channels: set[str] = set()
     for channel, residual in residuals.items():
         if channel == "gas_ratio":
             anomalous = residual < -scales[channel]
@@ -303,6 +304,7 @@ def _l5_result(
             anomalous = residual > scales[channel]
         if not anomalous:
             continue
+        anomalous_channels.add(channel)
 
         channel_neighbors = [
             (distance, neighbor[channel])
@@ -362,7 +364,7 @@ def _l5_result(
         "lon": lon,
         "residuals": residuals,
     }
-    return is_fault, is_plume
+    return is_fault, is_plume, anomalous_channels
 
 
 def _update_l3(
@@ -685,8 +687,11 @@ def process_packet(
                 for channel in ("gas_ratio", "noise_idx", "temp", "rh")
             ),
         )
-        l5_fault, l5_plume = _l5_result(packet, timestamp)
-        if l5_fault:
+        l5_fault, l5_plume, anomalous_channels = _l5_result(packet, timestamp)
+        isolated_l5_fault = (
+            l5_fault and len(anomalous_channels) <= 1 and not l4_triggered
+        )
+        if isolated_l5_fault:
             is_fault = True
             faulty_channels.add("spatial")
         layers = []

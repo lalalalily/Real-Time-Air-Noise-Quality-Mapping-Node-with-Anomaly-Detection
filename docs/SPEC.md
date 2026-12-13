@@ -34,7 +34,7 @@
 
 - `ts`: UTC ISO-8601 with a `Z` suffix or `+00:00` offset; naive timestamps are rejected.
 - **Nullable fields:** `lat` and `lon` (when `fix == false`), plus all sensor channels (`gas_raw`, `gas_ratio`, `temp`, `rh`, `noise_idx`, `noise_peak`, `noise_hits`) when a sensor fails (`NaN` serialized as `null`).
-- `gas_ratio` is consumed as a telemetry value; this software stack does not calculate a physical `$R_0$` or derive `gas_ratio` from `gas_raw`. The simulator synthesizes the ratio and converts it to raw ADC counts as `gas_raw = round(gas_ratio * 4095)`.
+- `gas_ratio` is consumed as a telemetry value; this software stack does not calculate a physical `$R_0$` or derive `gas_ratio` from `gas_raw`. The simulator synthesizes the ratio, scales it as `gas_voltage = min(2.50, max(0.0, gas_ratio * 2.00))`, and converts it to raw ADC counts as `gas_raw = round((gas_voltage / 2.50) * 4095)`. Thus `gas_ratio = 1.0` corresponds to `2.00 V` and `3276` ADC counts.
 - **Excluded fields:** Barometric pressure (`pres`) and particulate matter (`pm*`) do not exist in this build.
 
 ---
@@ -124,7 +124,7 @@ CREATE TABLE IF NOT EXISTS events (
     - If `sim == False`: trust `packet["edge_alert"]`.
     - If `sim == True`: compute directional modified z-score (`n >= 20`, `MAD > 0`):
         - `gas_ratio`: `0.6745 * (median - x) / MAD > 3.5` (drops only).
-        - `noise_idx` / `temp`: `0.6745 * (x - median) / MAD > 3.5` (rises only).
+        - `noise_idx` / `noise_peak` / `temp`: `0.6745 * (x - median) / MAD > 3.5` (rises only).
 - **L3 — Context-Aware Per-Node Hourly Baseline (`ZoneInfo("Asia/Baku")`):**
     - Keyed strictly **per `(node_id, baku_hour, is_weekend)`** (never shared across zones). Active once `n >= 30` and `MAD > 0`.
     - Directional score `> 3.5`: `(median - x) / (1.4826 * MAD)` for `gas_ratio`; `(x - median) / (1.4826 * MAD)` for `noise_idx` and `temp`.
@@ -135,8 +135,8 @@ CREATE TABLE IF NOT EXISTS events (
     - L4 triggers only if `score < score_threshold` for **3 consecutive packets (15 s)** OR immediately if corroborated by L2 or L3.
 - **L5 — Spatial Neighbor Check (`sim == True` only, in-memory Haversine):**
     - Neighbor radius: **`650 m`** (captures orthogonal `423–445 m` and diagonal `614 m` grid neighbors).
-    - Compare **baseline-normalized residuals** ($r_i = x_i - \text{node\_median}_i$) against the IDW-weighted residual of neighbors within `650 m` ($w_i = 1 / d_i^2$, with noise interpolated in the energy domain: $10 \log_{10}(\sum w_i 10^{L_i/10} / \sum w_i)$). Single-node residual spike = fault; multi-neighbor residual shift = real plume.
-    - With one valid neighbor, an unsupported target residual spike is classified as a fault; an aligned residual can indicate a shared shift. With two or more valid neighbors, at least two must support the IDW residual shift for plume classification.
+    - Compare **baseline-normalized residuals** ($r_i = x_i - \text{node\_median}_i$) against the IDW-weighted residual of neighbors within `650 m` ($w_i = 1 / d_i^2$, with noise interpolated in the energy domain: $10 \log_{10}(\sum w_i 10^{L_i/10} / \sum w_i)$). An unsupported single-node residual spike is a hardware fault only when the anomaly is isolated to one sensor channel and L4 is not triggered; anomalies across multiple channels or corroborated by L4 are classified by the normal cross-sensor rules instead. A multi-neighbor residual shift can indicate a real plume.
+    - With one valid neighbor, an aligned IDW residual shift can indicate a shared shift; otherwise, the target residual is fault-like only when it is the node's sole anomalous sensor channel and L4 is not triggered. With two or more valid neighbors, at least two must support the IDW residual shift for plume classification.
 
 ---
 
@@ -144,7 +144,7 @@ CREATE TABLE IF NOT EXISTS events (
 
 Evaluate in strict order from top to bottom:
 
-1. **`Hardware / sensor fault`:** L0 fault triggered (or L5 single-node fault on simulated nodes).
+1. **`Hardware / sensor fault`:** L0 fault triggered, or an L5 single-node residual spike on a simulated node is anomalous on at most one sensor channel and `l4_triggered` is false. If multiple channels are anomalous or L4 corroborates the reading, do not add an L5 spatial hardware fault; evaluate the remaining classifier rules normally.
 2. **`Humidity / thermal drift` (suppressed):** L1–L4 triggered on `gas_ratio` alone while `rh > 85.0` or 5-min `temp` rise `> 3.0 °C`, and `abs(delta_gas_5m) < 0.15`. An active multivariate L4 trigger blocks this gas-only suppression.
 3. **`Combustion / chemical fumes`:** `gas_ratio` anomalous (`< 0.55` or L2/L3 drop) AND `noise_idx < 70.0`.
 4. **`Heavy traffic`:** `noise_idx > 68.0` AND `gas_ratio < 0.78` AND `7 <= baku_hour <= 21`.
@@ -175,7 +175,7 @@ Before applying this precedence, at least one detector layer (`L0`–`L5`) must 
 
 - **Grid:** 12 nodes (`sim-00`..`sim-11`) in a `4 x 3` grid (`lat = round(40.5897 + 0.004 * (i // 4), 5)`, `lon = round(49.6686 + 0.005 * (i % 4), 5)`).
 - **Zones (`i % 4`):** `highway (0.80, 68)`, `industrial (0.75, 62)`, `residential (0.95, 42)`, `park (1.00, 28)`.
-- **Virtual clock & curves:** Advance a virtual UTC clock by `5 s` per step regardless of `--speed` wall-clock sleep (`5.0 / speed`). Compute `08:30` and `18:00` rush-hour Gaussian peaks in `ZoneInfo("Asia/Baku")`. Scale `gas_raw` for the 1:1 voltage divider (`0–2.50 V` mapped to `0–4095`), and enforce `noise_peak >= noise_idx` on bursts.
+- **Virtual clock & curves:** Advance a virtual UTC clock by `5 s` per step regardless of `--speed` wall-clock sleep (`5.0 / speed`). Compute `08:30` and `18:00` rush-hour Gaussian peaks in `ZoneInfo("Asia/Baku")`. Scale `gas_voltage = min(2.50, max(0.0, gas_ratio * 2.00))` before mapping `0–2.50 V` to `0–4095` ADC counts; `gas_ratio = 1.0` gives `2.00 V` and `3276` counts. Enforce `noise_peak >= noise_idx` on bursts.
 - **Gas-ratio synthesis:** Start from the zone `base_gas_ratio`, subtract `0.08 * rush_intensity`, add Gaussian noise with standard deviation `0.012`, and clamp to `[0, 1]`; event profiles then override combustion (`Uniform(0.38, 0.52)`) and heavy-traffic (`Uniform(0.65, 0.77)`) ratios or floor horn-event ratios at `0.70`. No physical `$R_0$` sensor calculation is implemented by the simulator.
 - **Datasets:**
     - Training (7 full days, Mon–Sun): `python sim.py dataset --days 7 --start 2026-11-23T00:00:00Z --seed 100 --events 0 --out data/train_data.jsonl`

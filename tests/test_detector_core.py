@@ -146,6 +146,41 @@ def test_simulated_l2_detects_directional_gas_ratio_drop():
     assert result["event_label"] == "Combustion / chemical fumes"
 
 
+def test_simulated_l2_detects_impulsive_noise_peak():
+    result = None
+    for index in range(20):
+        gas_ratio = 0.78 if index % 2 == 0 else 0.82
+        noise_idx = 50.0 if index % 2 == 0 else 50.1
+        noise_peak = 55.0 if index % 2 == 0 else 55.1
+        result = process(
+            packet(
+                node_id="horn-burst",
+                seconds=index * 5,
+                sim=True,
+                gas_ratio=gas_ratio,
+                gas_raw=round(gas_ratio * 4095),
+                noise_idx=noise_idx,
+                noise_peak=noise_peak,
+            )
+        )
+
+    result = process(
+        packet(
+            node_id="horn-burst",
+            seconds=100,
+            sim=True,
+            gas_ratio=0.8,
+            gas_raw=3276,
+            noise_idx=50.0,
+            noise_peak=90.0,
+        )
+    )
+
+    assert result is not None
+    assert "L2" in result["triggered_layers"]
+    assert result["event_label"] == "Horn / siren / impulsive noise"
+
+
 def test_high_humidity_suppresses_gas_only_sustained_anomaly():
     for index in range(3):
         process(

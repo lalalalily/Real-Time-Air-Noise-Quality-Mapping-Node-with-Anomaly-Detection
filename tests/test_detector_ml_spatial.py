@@ -243,7 +243,7 @@ def test_l5_handles_colocated_neighbors_without_zero_distance_weights():
     detector._spatial_history["sim-01"] = dict(co_located)
     detector._spatial_history["sim-02"] = dict(co_located)
 
-    is_fault, is_plume = detector._l5_result(
+    is_fault, is_plume, _ = detector._l5_result(
         packet("sim-00", noise_idx=60.5),
         START,
     )
@@ -255,7 +255,7 @@ def test_l5_handles_colocated_neighbors_without_zero_distance_weights():
 def test_l5_skips_when_no_valid_neighbors_are_available():
     prime_baseline("sim-00")
 
-    is_fault, is_plume = detector._l5_result(
+    is_fault, is_plume, _ = detector._l5_result(
         packet("sim-00", noise_idx=60.5),
         START,
     )
@@ -283,6 +283,52 @@ def test_l5_single_neighbor_spike_is_classified_as_fault():
     assert "L5" in result["triggered_layers"]
 
 
+def test_l5_multichannel_spike_is_classified_as_combustion():
+    prime_baseline("sim-00")
+    detector._spatial_history["sim-01"] = {
+        "timestamp": START,
+        "lat": 40.5897,
+        "lon": 49.6736,
+        "residuals": {"gas_ratio": 0.0, "noise_idx": 0.0, "temp": 0.0},
+    }
+
+    result = detector.process_packet(
+        packet(
+            "sim-00",
+            seconds=5,
+            gas_ratio=0.45,
+            gas_raw=1843,
+            noise_idx=60.5,
+            noise_peak=65.0,
+        ),
+        now=START + timedelta(seconds=6),
+    )
+
+    assert result["is_fault"] is False
+    assert "L5" in result["triggered_layers"]
+    assert result["event_label"] == "Combustion / chemical fumes"
+
+
+def test_l5_single_channel_spike_is_not_hardware_fault_when_l4_triggers(monkeypatch):
+    prime_baseline("sim-00")
+    detector._spatial_history["sim-01"] = {
+        "timestamp": START,
+        "lat": 40.5897,
+        "lon": 49.6736,
+        "residuals": {"noise_idx": 0.0},
+    }
+    monkeypatch.setattr(detector, "_l4_result", lambda *_args, **_kwargs: True)
+
+    result = detector.process_packet(
+        packet("sim-00", seconds=5, noise_idx=60.5, noise_peak=65.0),
+        now=START + timedelta(seconds=6),
+    )
+
+    assert result["is_fault"] is False
+    assert "L4" in result["triggered_layers"]
+    assert result["event_label"] == "General multivariate anomaly"
+
+
 def test_l5_single_neighbor_shared_residual_shift_is_plume():
     prime_baseline("sim-00")
     detector._spatial_history["sim-01"] = {
@@ -292,7 +338,7 @@ def test_l5_single_neighbor_shared_residual_shift_is_plume():
         "residuals": {"noise_idx": 20.0},
     }
 
-    is_fault, is_plume = detector._l5_result(
+    is_fault, is_plume, _ = detector._l5_result(
         packet("sim-00", noise_idx=60.5),
         START,
     )
