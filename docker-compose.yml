@@ -1,87 +1,92 @@
 services:
   mosquitto:
     image: eclipse-mosquitto:2.0
-    profiles: ["local-broker"]
-    entrypoint: ["/bin/sh", "-c"]
+    profiles:
+    - local-broker
+    entrypoint:
+    - /bin/sh
+    - -c
     command:
-      - >-
-        mosquitto_passwd -c -b /mosquitto/config/pwfile "$${MQTT_USER}"
-        "$${MQTT_PASS}" &&
-        chown mosquitto:mosquitto /mosquitto/config/pwfile &&
-        exec mosquitto -c /mosquitto/config/mosquitto.conf
+    - mosquitto_passwd -c -b /mosquitto/config/pwfile "$${MQTT_USER}" "$${MQTT_PASS}"
+      && chown mosquitto:mosquitto /mosquitto/config/pwfile && exec mosquitto -c /mosquitto/config/mosquitto.conf
     environment:
       MQTT_USER: ${MQTT_USER:-airnode}
       MQTT_PASS: ${MQTT_PASS:-local-mqtt-password}
     ports:
-      - "1883:1883"
+    - 1883:1883
     volumes:
-      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
-      - mosquitto_data:/mosquitto/data
+    - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+    - mosquitto_data:/mosquitto/data
     networks:
-      - private
-
+    - private
   db:
     image: mysql:8.4
-    command: ["--default-time-zone=+00:00"]
+    command:
+    - --default-time-zone=+00:00
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-local-root-password}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-air_quality}
       MYSQL_USER: ${MYSQL_USER:-air_app}
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:-local-app-password}
-    expose: ["3306"]
+    expose:
+    - '3306'
     volumes:
-      - mysqldata:/var/lib/mysql
-      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    - mysqldata:/var/lib/mysql
+    - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
       test:
-        [
-          "CMD-SHELL",
-          "mysqladmin ping -h 127.0.0.1 -uroot -p\"$${MYSQL_ROOT_PASSWORD}\" --silent",
-        ]
+      - CMD-SHELL
+      - mysqladmin ping -h 127.0.0.1 -uroot -p"$${MYSQL_ROOT_PASSWORD}" --silent
       interval: 5s
       timeout: 5s
       retries: 12
       start_period: 20s
     networks:
-      - private
-
+    - private
   app:
     image: app:latest
     build: .
-    command: ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    command:
+    - uvicorn
+    - backend.main:app
+    - --host
+    - 0.0.0.0
+    - --port
+    - '8000'
     ports:
-      - "8000:8000"
+    - 8000:8000
     environment:
       TZ: UTC
     env_file:
-      - path: .env
-        required: false
+    - path: .env
+      required: false
     volumes:
-      - ./data:/app/data
+    - ./data:/app/data
     depends_on:
       db:
         condition: service_healthy
     networks:
-      - private
-
+    - private
   simulator:
     image: simulator:latest
     build: .
-    command: ["python", "sim.py", "--speed", "${SIM_SPEED:-1}"]
-    profiles: ["sim"]
+    command:
+    - python
+    - sim.py
+    - --speed
+    - ${SIM_SPEED:-1}
+    profiles:
+    - sim
     env_file:
-      - path: .env
-        required: false
+    - path: .env
+      required: false
     volumes:
-      - ./data:/app/data
+    - ./data:/app/data
     networks:
-      - private
-
+    - private
 networks:
   private:
     driver: bridge
-    internal: true
-
 volumes:
-  mysqldata:
-  mosquitto_data:
+  mysqldata: null
+  mosquitto_data: null

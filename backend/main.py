@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
@@ -11,8 +11,10 @@ from typing import Any
 
 import aiomqtt
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy import func, select
 
-from backend.db import Event, SessionLocal, dispose_engine, insert_reading
+from backend.db import Event, Reading, SessionLocal, dispose_engine, insert_reading
 from backend.detector import (
     initialize_detector,
     process_packet as detect_packet,
@@ -218,6 +220,89 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/api/config")
+async def config() -> dict[str, str]:
+    return {
+        "google_maps_api_key": os.getenv("GOOGLE_MAPS_API_KEY", ""),
+        "map_id": os.getenv("GOOGLE_MAPS_MAP_ID", ""),
+    }
+
+
+@app.get("/api/history")
+async def history() -> dict[str, Any]:
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(hours=24)
+    start_utc = start.replace(tzinfo=None)
+    end_utc = end.replace(tzinfo=None)
+    bucket = func.date_format(
+        Reading.ts, "%Y-%m-%dT%H:%i:00Z"
+    ).label("ts")
+    readings_query = (
+        select(
+            bucket,
+            Reading.node_id,
+            func.max(Reading.mode).label("mode"),
+            func.avg(Reading.lat).label("lat"),
+            func.avg(Reading.lon).label("lon"),
+            func.max(Reading.fix).label("fix"),
+            func.max(Reading.sim).label("sim"),
+            func.max(Reading.is_fault).label("is_fault"),
+            func.max(func.nullif(Reading.event_label, "Normal")).label(
+                "event_label"
+            ),
+            func.max(Reading.triggered_layers).label("triggered_layers"),
+            func.avg(Reading.gas_ratio).label("gas_ratio"),
+            func.avg(Reading.noise_idx).label("noise_idx"),
+            func.avg(Reading.noise_peak).label("noise_peak"),
+            func.avg(Reading.temp).label("temp"),
+            func.avg(Reading.rh).label("rh"),
+            func.count().label("sample_count"),
+        )
+        .where(Reading.ts >= start_utc, Reading.ts < end_utc)
+        .group_by(bucket, Reading.node_id)
+        .order_by(bucket, Reading.node_id)
+    )
+    events_query = (
+        select(
+            Event.id,
+            Event.node_id,
+            Event.start_ts,
+            Event.end_ts,
+            Event.lat,
+            Event.lon,
+            Event.triggered_layers,
+            Event.event_label,
+            Event.severity,
+            Event.sim,
+        )
+        .where(Event.start_ts >= start_utc, Event.start_ts < end_utc)
+        .order_by(Event.start_ts.desc())
+        .limit(200)
+    )
+    async with SessionLocal() as session:
+        reading_rows = (await session.execute(readings_query)).mappings().all()
+        event_rows = (await session.execute(events_query)).mappings().all()
+
+    def utc_iso(value: datetime) -> str:
+        return value.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
+
+    events = [
+        {
+            **dict(row),
+            "start_ts": utc_iso(row["start_ts"]),
+            "end_ts": utc_iso(row["end_ts"]),
+        }
+        for row in event_rows
+    ]
+    return {
+        "start_ts": start.isoformat().replace("+00:00", "Z"),
+        "end_ts": end.isoformat().replace("+00:00", "Z"),
+        "bucket_seconds": 60,
+        "readings": [dict(row) for row in reading_rows],
+        "events": events,
+    }
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
     await connections.connect(websocket)
@@ -226,3 +311,6 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             await websocket.receive_text()
     except WebSocketDisconnect:
         connections.disconnect(websocket)
+
+
+app.mount("/", StaticFiles(directory="frontend", html=True), name="frontend")
