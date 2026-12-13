@@ -28,6 +28,17 @@ const BAKU_TIME = new Intl.DateTimeFormat("en-GB", {
   minute: "2-digit",
   hour12: false,
 });
+const BAKU_REPLAY_TIME = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Asia/Baku",
+  day: "2-digit",
+  month: "short",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+  timeZoneName: "short",
+});
 
 function showError(message) {
   const banner = $("#error-banner");
@@ -196,34 +207,43 @@ function removeTrails() {
 
 function updateTrails() {
   removeTrails();
-  const histories = new Map();
+  const points = [];
   for (const reading of state.readings) {
-    if (reading.sim || reading.mode !== "mobile" || !reading.fix) continue;
+    if (
+      reading.node_id !== "hero-01"
+      || reading.mode !== "mobile"
+      || reading.fix !== true
+      || reading.lat === null
+      || reading.lat === undefined
+      || reading.lon === null
+      || reading.lon === undefined
+      || reading[state.layer] === null
+      || reading[state.layer] === undefined
+    ) continue;
     const lat = Number(reading.lat);
     const lng = Number(reading.lon);
     const ts = Date.parse(reading.ts);
     if (!Number.isFinite(lat) || !Number.isFinite(lng) || !Number.isFinite(ts)) continue;
     if (state.selectedTime !== null && ts > state.selectedTime) continue;
-    const group = histories.get(reading.node_id) || [];
-    group.push({ lat, lng, ts });
-    histories.set(reading.node_id, group);
+    const value = Number(reading[state.layer]);
+    points.push({ lat, lng, ts, value });
   }
-  for (const points of histories.values()) {
-    points.sort((a, b) => a.ts - b.ts);
-    for (let index = 1; index < points.length; index += 1) {
-      const previous = points[index - 1];
-      const current = points[index];
-      if (current.ts - previous.ts > 5 * 60 * 1000) continue;
-      const segment = new google.maps.Polyline({
-        map: state.map,
-        path: [{ lat: previous.lat, lng: previous.lng }, { lat: current.lat, lng: current.lng }],
-        strokeColor: "#16846e",
-        strokeOpacity: 0.55,
-        strokeWeight: 3,
-        clickable: false,
-      });
-      state.trails.push(segment);
-    }
+  points.sort((a, b) => a.ts - b.ts);
+  for (let index = 1; index < points.length; index += 1) {
+    const previous = points[index - 1];
+    const current = points[index];
+    if (current.ts - previous.ts > 5 * 60 * 1000) continue;
+    const value = (previous.value + current.value) / 2;
+    if (!Number.isFinite(value)) continue;
+    const segment = new google.maps.Polyline({
+      map: state.map,
+      path: [{ lat: previous.lat, lng: previous.lng }, { lat: current.lat, lng: current.lng }],
+      strokeColor: channelColor(value),
+      strokeOpacity: 0.75,
+      strokeWeight: 4,
+      clickable: false,
+    });
+    state.trails.push(segment);
   }
 }
 
@@ -239,13 +259,23 @@ function channelColor(value) {
 function updateSurface(readings) {
   state.map.data.forEach((feature) => state.map.data.remove(feature));
   const samples = readings
+    .filter((reading) => (
+      reading.lat !== null
+      && reading.lat !== undefined
+      && reading.lon !== null
+      && reading.lon !== undefined
+      && reading[state.layer] !== null
+      && reading[state.layer] !== undefined
+      && reading.fix !== false
+      && reading.fix !== 0
+    ))
     .map((reading) => ({
       lat: Number(reading.lat),
       lng: Number(reading.lon),
       value: Number(reading[state.layer]),
     }))
     .filter((item) => Number.isFinite(item.lat) && Number.isFinite(item.lng) && Number.isFinite(item.value));
-  if (samples.length < 2) return;
+  if (!samples.length) return;
 
   const cellMeters = 75;
   const latitudeStep = cellMeters / 111320;
@@ -268,11 +298,12 @@ function updateSurface(readings) {
         const distance = Math.hypot(dx, dy);
         if (distance > 650) continue;
         const weight = 1 / Math.max(distance * distance, 1);
-        weighted += sample.value * weight;
+        weighted += (state.layer === "noise_idx" ? 10 ** (sample.value / 10) : sample.value) * weight;
         totalWeight += weight;
       }
       if (!totalWeight) continue;
-      const value = weighted / totalWeight;
+      const interpolated = weighted / totalWeight;
+      const value = state.layer === "noise_idx" ? 10 * Math.log10(interpolated) : interpolated;
       features.push({
         type: "Feature",
         properties: { color: channelColor(value) },
@@ -447,10 +478,23 @@ function connectWebSocket() {
   socket.addEventListener("error", () => socket.close());
 }
 
+function updateReplayReadout(value = state.selectedTime) {
+  $("#timeline-current").textContent = BAKU_REPLAY_TIME.format(
+    new Date(value === null ? Date.now() : value),
+  );
+  $("#return-live").hidden = value === null;
+}
+
 function setSelectedTime(value) {
   state.selectedTime = value;
-  $("#timeline-current").textContent = formatTime(value);
+  updateReplayReadout(value);
   renderMapData();
+}
+
+function selectedTimeForSlider(value) {
+  const range = $("#history-slider");
+  const fraction = Math.max(0, Math.min(1, Number(value) / Number(range.max)));
+  return state.historyStart + (state.historyEnd - state.historyStart) * fraction;
 }
 
 function setupControls() {
@@ -478,10 +522,8 @@ function setupControls() {
   });
   $("#history-slider").addEventListener("input", (event) => {
     stopPlayback();
-    const minutes = Number(event.target.value);
-    const timestamp = state.historyStart + minutes * 60 * 1000;
-    const isLive = minutes >= 1440;
-    setSelectedTime(isLive ? null : timestamp);
+    const value = Number(event.target.value);
+    setSelectedTime(value >= Number(event.target.max) ? null : selectedTimeForSlider(value));
   });
   $("#playback-toggle").addEventListener("click", () => {
     if (state.playbackTimer) {
@@ -490,15 +532,20 @@ function setupControls() {
     }
     const slider = $("#history-slider");
     if (Number(slider.value) >= Number(slider.max)) slider.value = "0";
+    setSelectedTime(selectedTimeForSlider(slider.value));
     $("#play-icon").innerHTML = '<path d="M4 3h3v10H4zm5 0h3v10H9z"></path>';
     $("#playback-toggle").setAttribute("aria-label", "Pause history");
     state.playbackTimer = window.setInterval(() => {
-      const next = Number(slider.value) + 1;
+      const next = Math.min(Number(slider.max), Number(slider.value) + 1);
       slider.value = String(next);
-      const timestamp = state.historyStart + next * 60 * 1000;
-      setSelectedTime(next >= Number(slider.max) ? null : timestamp);
+      setSelectedTime(next >= Number(slider.max) ? null : selectedTimeForSlider(next));
       if (next >= Number(slider.max)) stopPlayback();
     }, 350);
+  });
+  $("#return-live").addEventListener("click", () => {
+    stopPlayback();
+    $("#history-slider").value = $("#history-slider").max;
+    setSelectedTime(null);
   });
 }
 
@@ -517,9 +564,15 @@ async function loadHistory() {
   state.historyEnd = Date.parse(history.end_ts);
   state.readings = Array.isArray(history.readings) ? history.readings : [];
   state.events = Array.isArray(history.events) ? history.events : [];
-  $("#history-slider").value = "1440";
-  setSelectedTime(null);
-  $("#timeline-current").textContent = formatTime(state.historyEnd);
+  const slider = $("#history-slider");
+  if (state.selectedTime === null) {
+    slider.value = slider.max;
+  } else {
+    const position = ((state.selectedTime - state.historyStart) / (state.historyEnd - state.historyStart)) * Number(slider.max);
+    slider.value = String(Math.max(0, Math.min(Number(slider.max), position)));
+  }
+  updateReplayReadout();
+  renderMapData();
   renderLog();
 }
 

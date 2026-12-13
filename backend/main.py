@@ -14,6 +14,11 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
 
+from backend.alerts import (
+    SUBSCRIBERS,
+    dispatch_telegram_alert,
+    sync_subscribers,
+)
 from backend.db import Event, Reading, SessionLocal, dispose_engine, insert_reading
 from backend.detector import (
     initialize_detector,
@@ -98,6 +103,11 @@ async def process_packet(packet: dict[str, Any], backfill: bool = False) -> None
         async with SessionLocal() as session:
             async with session.begin():
                 session.add(event)
+        await dispatch_telegram_alert(
+            detected,
+            severity=event.severity,
+            backfill=backfill,
+        )
     if not backfill:
         await connections.broadcast(detected)
 
@@ -184,6 +194,12 @@ async def run_mqtt_subscriber() -> None:
             await handle_mqtt_message(str(message.topic), message.payload)
 
 
+async def poll_telegram_subscribers() -> None:
+    while True:
+        await asyncio.sleep(10)
+        await sync_subscribers(SUBSCRIBERS)
+
+
 def _subscriber_finished(task: asyncio.Task[None]) -> None:
     if task.cancelled():
         return
@@ -198,16 +214,23 @@ def _subscriber_finished(task: asyncio.Task[None]) -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     initialize_detector()
+    await sync_subscribers(SUBSCRIBERS)
+    telegram_poller = asyncio.create_task(
+        poll_telegram_subscribers(),
+        name="telegram-subscriber-poller",
+    )
     subscriber = asyncio.create_task(run_mqtt_subscriber(), name="mqtt-subscriber")
     subscriber.add_done_callback(_subscriber_finished)
     try:
         yield
     finally:
+        telegram_poller.cancel()
         subscriber.cancel()
-        try:
-            await subscriber
-        except asyncio.CancelledError:
-            pass
+        for task in (telegram_poller, subscriber):
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         save_detector_baseline()
         await dispose_engine()
 
