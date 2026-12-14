@@ -10,6 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import backend.detector as detector
+import eval as evaluator
 
 
 UTC = timezone.utc
@@ -41,10 +42,11 @@ def packet(node_id="sim-00", seconds=0, **overrides):
 
 
 def prime_baseline(node_id):
-    detector._l3_baselines[(node_id, 8, True)] = {
+    detector._l3_baselines[(node_id, 8, 0, True)] = {
         "gas_ratio": deque([0.79, 0.81] * 30, maxlen=detector.L3_WINDOW_SIZE),
         "noise_idx": deque([40.0, 41.0] * 30, maxlen=detector.L3_WINDOW_SIZE),
         "temp": deque([19.9, 20.1] * 30, maxlen=detector.L3_WINDOW_SIZE),
+        "rh": deque([59.5, 60.5] * 30, maxlen=detector.L3_WINDOW_SIZE),
     }
 
 
@@ -55,7 +57,7 @@ def setup_function():
 def test_l3_uses_per_node_baku_rush_hour_baselines():
     prime_baseline("rush-node")
     prime_baseline("quiet-node")
-    detector._l3_baselines[("rush-node", 8, True)]["noise_idx"] = deque(
+    detector._l3_baselines[("rush-node", 8, 0, True)]["noise_idx"] = deque(
         [64.0, 65.0] * 30, maxlen=detector.L3_WINDOW_SIZE
     )
 
@@ -71,6 +73,156 @@ def test_l3_uses_per_node_baku_rush_hour_baselines():
     assert "L3" not in rush["triggered_layers"]
     assert "L3" in quiet["triggered_layers"]
     assert rush["event_label"] == "Normal"
+
+
+def test_l3_baselines_are_partitioned_into_baku_quarter_hours():
+    prime_baseline("quarter-node")
+    before_boundary = START + timedelta(minutes=14, seconds=55)
+    after_boundary = START + timedelta(minutes=15)
+
+    assert detector._l3_bucket(
+        "quarter-node", "gas_ratio", before_boundary
+    ) is not None
+    assert detector._l3_bucket(
+        "quarter-node", "gas_ratio", after_boundary
+    ) is None
+
+
+def test_l3_moderate_spikes_need_two_packets_and_strong_spike_is_immediate():
+    prime_baseline("l3-moderate")
+    moderate_packet = packet("l3-moderate", gas_ratio=0.74, gas_raw=3029)
+    first_layers, first_channels = detector._l3_results(
+        moderate_packet, START, set()
+    )
+    second_layers, second_channels = detector._l3_results(
+        packet("l3-moderate", seconds=5, gas_ratio=0.74, gas_raw=3029),
+        START + timedelta(seconds=5),
+        set(),
+    )
+    assert first_layers == set()
+    assert first_channels["gas_ratio"] is False
+    assert second_layers == {"L3"}
+    assert second_channels["gas_ratio"] is True
+
+    detector.reset_detector_state()
+    prime_baseline("l3-gap")
+    first_layers, _ = detector._l3_results(
+        packet("l3-gap", gas_ratio=0.74, gas_raw=3029), START, set()
+    )
+    after_gap_layers, after_gap_channels = detector._l3_results(
+        packet("l3-gap", seconds=20, gas_ratio=0.74, gas_raw=3029),
+        START + timedelta(seconds=20),
+        set(),
+    )
+    assert first_layers == set()
+    assert after_gap_layers == set()
+    assert after_gap_channels["gas_ratio"] is False
+
+    prime_baseline("l3-strong")
+    strong_layers, strong_channels = detector._l3_results(
+        packet("l3-strong", gas_ratio=0.70, gas_raw=2867),
+        START,
+        set(),
+    )
+    assert strong_layers == {"L3"}
+    assert strong_channels["gas_ratio"] is True
+
+
+def test_l2_moderate_scores_need_two_packets_but_noise_peak_is_immediate():
+    moderate_channels = (
+        ("gas_ratio", [0.79, 0.81] * 10, 0.73),
+        ("noise_idx", [40.0, 41.0] * 10, 43.8),
+        ("temp", [20.0, 21.0] * 10, 24.5),
+    )
+    for channel, baseline_values, anomaly_value in moderate_channels:
+        node_id = "l2-moderate-" + channel
+        detector._rolling_windows[(node_id, channel)].extend(
+            (START - timedelta(seconds=100 - index * 5), value)
+            for index, value in enumerate(baseline_values)
+        )
+        base_packet = packet(node_id, sim=True, **{channel: anomaly_value})
+        if channel == "gas_ratio":
+            base_packet["gas_raw"] = 2984
+        first = detector._rolling_results(base_packet, START, set())[1]
+        second_packet = packet(
+            node_id,
+            seconds=5,
+            sim=True,
+            **{channel: anomaly_value},
+        )
+        if channel == "gas_ratio":
+            second_packet["gas_raw"] = 2984
+        second = detector._rolling_results(
+            second_packet, START + timedelta(seconds=5), set()
+        )[1]
+        assert first[channel] is False
+        assert second[channel] is True
+
+        gap_node = "l2-gap-" + channel
+        detector._rolling_windows[(gap_node, channel)].extend(
+            (START - timedelta(seconds=100 - index * 5), value)
+            for index, value in enumerate(baseline_values)
+        )
+        first_gap_packet = packet(gap_node, sim=True, **{channel: anomaly_value})
+        if channel == "gas_ratio":
+            first_gap_packet["gas_raw"] = 2984
+        detector._rolling_results(first_gap_packet, START, set())
+        second_gap_packet = packet(
+            gap_node, seconds=20, sim=True, **{channel: anomaly_value}
+        )
+        if channel == "gas_ratio":
+            second_gap_packet["gas_raw"] = 2984
+        after_gap = detector._rolling_results(
+            second_gap_packet, START + timedelta(seconds=20), set()
+        )[1]
+        assert after_gap[channel] is False
+
+    peak_node = "l2-peak"
+    detector._rolling_windows[(peak_node, "noise_peak")].extend(
+        (START - timedelta(seconds=100 - index * 5), value)
+        for index, value in enumerate([60.0, 61.0] * 10)
+    )
+    peak = detector._rolling_results(
+        packet(peak_node, sim=True, noise_peak=64.0),
+        START,
+        set(),
+    )[1]
+
+    assert peak["noise_peak"] is True
+
+
+def test_l2_strong_directional_score_fires_immediately():
+    node_id = "l2-strong"
+    detector._rolling_windows[(node_id, "gas_ratio")].extend(
+        (START - timedelta(seconds=100 - index * 5), value)
+        for index, value in enumerate([0.79, 0.81] * 10)
+    )
+    flags = detector._rolling_results(
+        packet(node_id, sim=True, gas_ratio=0.70, gas_raw=2867),
+        START,
+        set(),
+    )[1]
+
+    assert flags["gas_ratio"] is True
+
+
+def test_l5_noise_temp_and_rh_use_requested_minimum_scales():
+    prime_baseline("sim-00")
+    detector._spatial_history["sim-01"] = {
+        "timestamp": START,
+        "lat": 40.5897,
+        "lon": 49.6736,
+        "residuals": {"gas_ratio": 0.0, "noise_idx": 0.0, "temp": 0.0, "rh": 0.0},
+    }
+
+    is_fault, is_plume, anomalous = detector._l5_result(
+        packet("sim-00", noise_idx=45.0, temp=22.5, rh=73.0),
+        START + timedelta(seconds=1),
+    )
+
+    assert is_fault is True
+    assert is_plume is False
+    assert anomalous == {"noise_idx", "temp", "rh"}
 
 
 def _training_rows(path: Path):
@@ -165,6 +317,95 @@ def test_clean_training_row_keeps_rows_outside_l1_thresholds():
     )
 
     assert detector._clean_training_row(sample) is not None
+
+
+def _write_quarter_hour_training_rows(path: Path, count: int):
+    rows = []
+    for index in range(count):
+        sample = packet(
+            "fit-node",
+            seconds=index,
+            ts=(START + timedelta(seconds=index)).isoformat().replace(
+                "+00:00", "Z"
+            ),
+            gas_ratio=0.78 + (index % 7) * 0.005,
+            gas_raw=round((0.78 + (index % 7) * 0.005) * 4095),
+            noise_idx=58.0 + (index % 9) * 0.7,
+            noise_peak=62.0 + (index % 11) * 0.8,
+            temp=18.0 + (index % 5) * 0.4,
+            rh=45.0 + (index % 13),
+        )
+        rows.append(sample)
+    path.write_text(
+        "\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8"
+    )
+    return rows
+
+
+def test_fit_baselines_keeps_all_clean_rows_in_file_ordered_quarter_buckets(tmp_path):
+    training_path = tmp_path / "training.jsonl"
+    rows = _write_quarter_hour_training_rows(training_path, 350)
+
+    baselines, _model, _threshold = detector.fit_baselines(training_path)
+
+    assert baselines
+    assert all(len(key) == 4 for key in baselines)
+    expected_counts = {}
+    for row in rows:
+        timestamp = detector._packet_timestamp(row["ts"])
+        hour, quarter, weekend = detector._l3_context(timestamp)
+        key = (row["node_id"], hour, quarter, weekend)
+        expected_counts[key] = expected_counts.get(key, 0) + 1
+    for key, available in expected_counts.items():
+        expected_length = min(detector.L3_WINDOW_SIZE, available)
+        assert all(
+            len(bucket) == expected_length
+            for bucket in baselines[key].values()
+        )
+    assert max(len(bucket) for channels in baselines.values()
+               for bucket in channels.values()) == detector.L3_WINDOW_SIZE
+
+
+def test_eval_and_initialize_detector_install_identical_baselines(tmp_path):
+    training_path = tmp_path / "training.jsonl"
+    _write_quarter_hour_training_rows(training_path, 350)
+    cache_path = tmp_path / "baseline.joblib"
+
+    evaluator.fit_in_memory(training_path)
+    eval_baselines = {
+        key: {channel: len(values) for channel, values in channels.items()}
+        for key, channels in detector._l3_baselines.items()
+    }
+
+    detector.reset_detector_state()
+    detector.initialize_detector(training_path, cache_path)
+    initialized_baselines = {
+        key: {channel: len(values) for channel, values in channels.items()}
+        for key, channels in detector._l3_baselines.items()
+    }
+
+    assert all(len(key) == 4 for key in initialized_baselines)
+    assert initialized_baselines == eval_baselines
+
+
+def test_initialize_detector_ignores_cache_with_old_l3_keys(tmp_path):
+    training_path = tmp_path / "training.jsonl"
+    _write_quarter_hour_training_rows(training_path, 40)
+    cache_path = tmp_path / "legacy.joblib"
+    detector.joblib.dump(
+        {
+            "l3_baselines": {("fit-node", 8, True): {}},
+            "l4_model": None,
+            "l4_score_threshold": 0.0,
+        },
+        cache_path,
+    )
+
+    detector.initialize_detector(training_path, cache_path)
+
+    assert detector._l4_model is not None
+    assert detector._l4_score_threshold is not None
+    assert all(len(key) == 4 for key in detector._l3_baselines)
 
 
 def test_packet_timestamp_rejects_naive_iso_timestamp():
@@ -444,7 +685,7 @@ def test_l5_single_neighbor_shared_residual_shift_is_plume():
 def test_l5_residuals_use_each_nodes_own_baseline():
     prime_baseline("sim-00")
     prime_baseline("sim-01")
-    detector._l3_baselines[("sim-01", 8, True)]["noise_idx"] = deque(
+    detector._l3_baselines[("sim-01", 8, 0, True)]["noise_idx"] = deque(
         [59.9, 60.1] * 30,
         maxlen=detector.L3_WINDOW_SIZE,
     )
@@ -454,3 +695,42 @@ def test_l5_residuals_use_each_nodes_own_baseline():
 
     assert detector._spatial_history["sim-00"]["residuals"]["noise_idx"] == 20.0
     assert detector._spatial_history["sim-01"]["residuals"]["noise_idx"] == 0.5
+
+
+def test_l5_includes_rh_and_prevents_multichannel_fault_isolation():
+    prime_baseline("sim-00")
+    detector._spatial_history["sim-01"] = {
+        "timestamp": START,
+        "lat": 40.5897,
+        "lon": 49.6736,
+        "residuals": {
+            "gas_ratio": 0.0,
+            "noise_idx": 0.0,
+            "temp": 0.0,
+            "rh": 0.0,
+        },
+    }
+
+    is_fault, is_plume, anomalous = detector._l5_result(
+        packet("sim-00", rh=80.0),
+        START + timedelta(seconds=1),
+    )
+    assert is_fault is True
+    assert is_plume is False
+    assert anomalous == {"rh"}
+
+    detector.reset_detector_state()
+    prime_baseline("sim-00")
+    detector._spatial_history["sim-01"] = {
+        "timestamp": START,
+        "lat": 40.5897,
+        "lon": 49.6736,
+        "residuals": {"gas_ratio": 0.0, "noise_idx": 0.0, "temp": 0.0, "rh": 0.0},
+    }
+    result = detector.process_packet(
+        packet("sim-00", seconds=5, temp=24.0, rh=80.0),
+        now=START + timedelta(seconds=6),
+    )
+
+    assert result["is_fault"] is False
+    assert result["event_label"] == "General multivariate anomaly"

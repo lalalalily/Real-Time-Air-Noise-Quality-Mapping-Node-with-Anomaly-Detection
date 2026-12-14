@@ -1,15 +1,10 @@
 import argparse
 import json
-import random
 import sys
-from collections import defaultdict, deque
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
-from zoneinfo import ZoneInfo
-
-import numpy as np
-from sklearn.ensemble import IsolationForest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -17,10 +12,6 @@ from backend import detector
 
 
 UTC = timezone.utc
-BAKU = ZoneInfo("Asia/Baku")
-L3_CHANNELS = ("gas_ratio", "noise_idx", "temp")
-L3_WINDOW_SIZE = 300
-L4_MAX_TRAINING_ROWS = 50_000
 
 
 def parse_timestamp(value: str) -> datetime:
@@ -200,34 +191,8 @@ def false_alarms_per_node_day(fp: int, num_nodes: int, test_days: int) -> float:
 
 def fit_in_memory(training_path: str | Path) -> None:
     detector.reset_detector_state()
-    clean_rows = []
-    for packet in load_jsonl(training_path):
-        clean = detector._clean_training_row(packet)
-        if clean is not None:
-            clean_rows.append((clean[0], packet, clean[1]))
-    if len(clean_rows) < 2:
-        raise ValueError("at least two clean training rows are required")
-    if len(clean_rows) > L4_MAX_TRAINING_ROWS:
-        clean_rows = random.Random(42).sample(clean_rows, L4_MAX_TRAINING_ROWS)
-
-    baselines = {}
-    for timestamp, packet, _ in clean_rows:
-        hour = timestamp.astimezone(BAKU).hour
-        weekend = timestamp.astimezone(BAKU).weekday() >= 5
-        key = (packet["node_id"], hour, weekend)
-        buckets = baselines.setdefault(
-            key,
-            {channel: deque(maxlen=L3_WINDOW_SIZE) for channel in L3_CHANNELS},
-        )
-        for channel in L3_CHANNELS:
-            value = detector._finite_number(packet.get(channel))
-            if value is not None:
-                buckets[channel].append(value)
-
-    features = np.asarray([row[2] for row in clean_rows], dtype=float)
-    model = IsolationForest(n_estimators=100, contamination="auto", random_state=42)
-    model.fit(features)
-    threshold = float(np.percentile(model.decision_function(features), 0.1))
+    baselines, model, threshold = detector.fit_baselines(training_path)
+    detector._l3_baselines.clear()
     detector._l3_baselines.update(baselines)
     detector._l4_model = model
     detector._l4_score_threshold = threshold

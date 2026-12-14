@@ -29,10 +29,12 @@ SENSOR_CHANNELS = (
 ROLLING_CHANNELS = ("gas_ratio", "noise_idx", "noise_peak", "temp")
 L1_THRESHOLDS = {
     "gas_ratio": ("gas_ratio", lambda value: value < 0.55),
-    "noise_idx": ("noise_idx", lambda value: value > 75.0),
+    "noise_idx": ("noise_idx", lambda value: value > 85.0),
     "temp": ("temp", lambda value: value > 35.0),
 }
 BASELINE_CHANNELS = ("gas_ratio", "noise_idx", "temp")
+L3_CHANNELS = BASELINE_CHANNELS
+SPATIAL_CHANNELS = ("gas_ratio", "noise_idx", "temp", "rh")
 L4_CHANNELS = ("gas_ratio", "noise_idx", "noise_peak", "temp", "rh")
 L3_WINDOW_SIZE = 300
 L4_MAX_TRAINING_ROWS = 50_000
@@ -46,7 +48,9 @@ _rolling_windows: dict[tuple[str, str], deque[tuple[datetime, float]]] = default
     lambda: deque(maxlen=60)
 )
 _l1_streaks: dict[tuple[str, str], tuple[int, datetime, datetime]] = {}
-_l3_baselines: dict[tuple[str, int, bool], dict[str, deque[float]]] = {}
+_l2_streaks: dict[tuple[str, str], tuple[int, datetime, float, float]] = {}
+_l3_baselines: dict[tuple[str, int, int, bool], dict[str, deque[float]]] = {}
+_l3_streaks: dict[tuple[str, str], tuple[int, datetime]] = {}
 _l4_model: IsolationForest | None = None
 _l4_score_threshold: float | None = None
 _l4_streaks: dict[str, tuple[int, datetime]] = {}
@@ -59,7 +63,9 @@ def reset_detector_state() -> None:
     _flatline_windows.clear()
     _rolling_windows.clear()
     _l1_streaks.clear()
+    _l2_streaks.clear()
     _l3_baselines.clear()
+    _l3_streaks.clear()
     _l4_streaks.clear()
     _spatial_history.clear()
     global _l4_model, _l4_score_threshold
@@ -70,6 +76,11 @@ def reset_detector_state() -> None:
 def _baku_context(timestamp: datetime) -> tuple[int, bool]:
     local_time = timestamp.astimezone(BAKU)
     return local_time.hour, local_time.weekday() >= 5
+
+
+def _l3_context(timestamp: datetime) -> tuple[int, int, bool]:
+    local_time = timestamp.astimezone(BAKU)
+    return local_time.hour, local_time.minute // 15, local_time.weekday() >= 5
 
 
 def _feature_vector(packet: dict[str, Any], timestamp: datetime) -> list[float] | None:
@@ -104,52 +115,77 @@ def _clean_training_row(packet: dict[str, Any]) -> tuple[datetime, list[float]] 
     return (timestamp, features) if features is not None else None
 
 
-def initialize_detector(
-    training_path: str | Path = "/app/data/train_data.jsonl",
-    baseline_path: str | Path = "/app/data/detector_baseline.joblib",
-) -> None:
-    """Load cached model state or fit and cache clean training baselines."""
-    global _l4_model, _l4_score_threshold
-    cache_path = Path(baseline_path)
-    if cache_path.is_file():
-        state = joblib.load(cache_path)
-        _l3_baselines.update(state["l3_baselines"])
-        _l4_model = state["l4_model"]
-        _l4_score_threshold = float(state["l4_score_threshold"])
-        return
-
+def fit_baselines(
+    training_path: str | Path,
+) -> tuple[
+    dict[tuple[str, int, int, bool], dict[str, deque[float]]],
+    IsolationForest,
+    float,
+]:
+    """Fit quarter-hour L3 buckets and a calibrated L4 model from clean rows."""
     clean_rows: list[tuple[datetime, dict[str, Any], list[float]]] = []
+    baselines: dict[tuple[str, int, int, bool], dict[str, deque[float]]] = {}
     with Path(training_path).open(encoding="utf-8") as training_file:
         for line in training_file:
+            if not line.strip():
+                continue
             packet = json.loads(line)
             clean = _clean_training_row(packet)
-            if clean is not None:
-                clean_rows.append((clean[0], packet, clean[1]))
+            if clean is None:
+                continue
+            timestamp, features = clean
+            clean_rows.append((timestamp, packet, features))
+
+            hour, quarter, weekend = _l3_context(timestamp)
+            key = (packet["node_id"], hour, quarter, weekend)
+            buckets = baselines.setdefault(
+                key,
+                {
+                    channel: deque(maxlen=L3_WINDOW_SIZE)
+                    for channel in SPATIAL_CHANNELS
+                },
+            )
+            for channel in SPATIAL_CHANNELS:
+                value = _finite_number(packet.get(channel))
+                if value is not None:
+                    buckets[channel].append(value)
+
     if len(clean_rows) < 2:
         raise ValueError("at least two clean training rows are required")
 
-    rng = random.Random(42)
-    if len(clean_rows) > L4_MAX_TRAINING_ROWS:
-        clean_rows = rng.sample(clean_rows, L4_MAX_TRAINING_ROWS)
-
-    baselines: dict[tuple[str, int, bool], dict[str, deque[float]]] = {}
-    for timestamp, packet, _ in clean_rows:
-        hour, weekend = _baku_context(timestamp)
-        key = (packet["node_id"], hour, weekend)
-        buckets = baselines.setdefault(
-            key, {channel: deque(maxlen=L3_WINDOW_SIZE) for channel in BASELINE_CHANNELS}
-        )
-        for channel in BASELINE_CHANNELS:
-            value = _finite_number(packet.get(channel))
-            if value is not None:
-                buckets[channel].append(value)
-    training_features = np.asarray([row[2] for row in clean_rows], dtype=float)
+    fit_rows = clean_rows
+    if len(fit_rows) > L4_MAX_TRAINING_ROWS:
+        fit_rows = random.Random(42).sample(fit_rows, L4_MAX_TRAINING_ROWS)
+    training_features = np.asarray([row[2] for row in fit_rows], dtype=float)
     model = IsolationForest(
         n_estimators=100, contamination="auto", random_state=42
     )
     model.fit(training_features)
     threshold = float(np.percentile(model.decision_function(training_features), 0.1))
+    return baselines, model, threshold
 
+
+def initialize_detector(
+    training_path: str | Path = "/app/data/train_data.jsonl",
+    baseline_path: str | Path = "/app/data/detector_baseline.joblib",
+) -> None:
+    """Load a compatible cache or fit and cache clean training baselines."""
+    global _l4_model, _l4_score_threshold
+    cache_path = Path(baseline_path)
+    if cache_path.is_file():
+        state = joblib.load(cache_path)
+        cached_baselines = state.get("l3_baselines", {})
+        if cached_baselines and all(
+            isinstance(key, tuple) and len(key) == 4 for key in cached_baselines
+        ):
+            _l3_baselines.clear()
+            _l3_baselines.update(cached_baselines)
+            _l4_model = state["l4_model"]
+            _l4_score_threshold = float(state["l4_score_threshold"])
+            return
+
+    baselines, model, threshold = fit_baselines(training_path)
+    _l3_baselines.clear()
     _l3_baselines.update(baselines)
     _l4_model = model
     _l4_score_threshold = threshold
@@ -175,6 +211,7 @@ def _logical_anomalous_channels(
         "noise_peak": "noise",
         "noise": "noise",
         "temp": "temp",
+        "rh": "rh",
     }
     anomalous = {
         logical_channels[channel]
@@ -208,8 +245,8 @@ def save_detector_baseline(
 def _l3_bucket(
     node_id: str, channel: str, timestamp: datetime
 ) -> deque[float] | None:
-    hour, weekend = _baku_context(timestamp)
-    return _l3_baselines.get((node_id, hour, weekend), {}).get(channel)
+    hour, quarter, weekend = _l3_context(timestamp)
+    return _l3_baselines.get((node_id, hour, quarter, weekend), {}).get(channel)
 
 
 def _l3_results(
@@ -233,7 +270,27 @@ def _l3_results(
             mad = float(np.median(np.abs(samples - median)))
             if mad > 0.0:
                 delta = median - value if channel == "gas_ratio" else value - median
-                triggered = delta / (1.4826 * mad) > 3.5
+                score = delta / (1.4826 * mad)
+                key = (node_id, channel)
+                if score > 5.5:
+                    triggered = True
+                    _l3_streaks.pop(key, None)
+                elif score > 3.5:
+                    previous = _l3_streaks.get(key)
+                    if previous is None or (
+                        timestamp - previous[1]
+                    ).total_seconds() > 15:
+                        count = 1
+                    else:
+                        count = previous[0] + 1
+                    _l3_streaks[key] = (count, timestamp)
+                    triggered = count >= 2
+                else:
+                    _l3_streaks.pop(key, None)
+            else:
+                _l3_streaks.pop((node_id, channel), None)
+        else:
+            _l3_streaks.pop((node_id, channel), None)
         channel_results[channel] = triggered
     return ({"L3"} if any(channel_results.values()) else set()), channel_results
 
@@ -290,8 +347,13 @@ def _l5_result(
     node_id = packet["node_id"]
     residuals: dict[str, float] = {}
     scales: dict[str, float] = {}
-    thresholds = {"gas_ratio": 0.10, "noise_idx": 8.0, "temp": 5.0}
-    for channel in BASELINE_CHANNELS:
+    thresholds = {
+        "gas_ratio": 0.10,
+        "noise_idx": 4.0,
+        "temp": 2.0,
+        "rh": 12.0,
+    }
+    for channel in SPATIAL_CHANNELS:
         value = _finite_number(packet.get(channel))
         bucket = _l3_bucket(node_id, channel, timestamp)
         if value is None or bucket is None or not bucket:
@@ -392,12 +454,12 @@ def _update_l3(
     if is_fault or is_anomaly:
         return
     node_id = packet["node_id"]
-    hour, weekend = _baku_context(timestamp)
-    key = (node_id, hour, weekend)
+    hour, quarter, weekend = _l3_context(timestamp)
+    key = (node_id, hour, quarter, weekend)
     buckets = _l3_baselines.setdefault(
-        key, {channel: deque(maxlen=L3_WINDOW_SIZE) for channel in BASELINE_CHANNELS}
+        key, {channel: deque(maxlen=L3_WINDOW_SIZE) for channel in SPATIAL_CHANNELS}
     )
-    for channel in BASELINE_CHANNELS:
+    for channel in SPATIAL_CHANNELS:
         value = _finite_number(packet.get(channel))
         if value is not None:
             buckets[channel].append(value)
@@ -525,6 +587,7 @@ def _rolling_results(
         if channel == "gas_ratio" and "gas_raw" in faulty_channels:
             masked = True
         if value is None or masked:
+            _l2_streaks.pop((node_id, channel), None)
             continue
 
         key = (node_id, channel)
@@ -532,19 +595,53 @@ def _rolling_results(
         cutoff = timestamp - timedelta(seconds=300)
         while window and window[0][0] < cutoff:
             window.popleft()
-        window.append((timestamp, value))
         if packet.get("sim") is True:
             values = np.asarray([sample for _, sample in window], dtype=float)
             if len(values) < 20:
+                _l2_streaks.pop(key, None)
+                window.append((timestamp, value))
                 continue
             median = float(np.median(values))
             mad = float(np.median(np.abs(values - median)))
             if mad == 0.0:
+                _l2_streaks.pop(key, None)
+                window.append((timestamp, value))
                 continue
+            previous = _l2_streaks.get(key)
+            if (
+                previous is not None
+                and (timestamp - previous[1]).total_seconds() <= 15
+            ):
+                median, mad = previous[2], previous[3]
             directional_delta = (
                 median - value if channel == "gas_ratio" else value - median
             )
-            l2_channels[channel] = 0.6745 * directional_delta / mad > 3.5
+            score = 0.6745 * directional_delta / mad
+            if score > 5.5:
+                l2_channels[channel] = True
+                _l2_streaks.pop(key, None)
+            elif score > 3.5 and channel == "noise_peak":
+                l2_channels[channel] = True
+                _l2_streaks.pop(key, None)
+            elif score > 3.5:
+                if previous is None or (
+                    timestamp - previous[1]
+                ).total_seconds() > 15:
+                    count = 1
+                    baseline_median, baseline_mad = median, mad
+                else:
+                    count = previous[0] + 1
+                    baseline_median, baseline_mad = previous[2], previous[3]
+                _l2_streaks[key] = (
+                    count, timestamp, baseline_median, baseline_mad
+                )
+                l2_channels[channel] = count >= 2
+            else:
+                _l2_streaks.pop(key, None)
+            window.append((timestamp, value))
+        else:
+            _l2_streaks.pop(key, None)
+            window.append((timestamp, value))
     if packet.get("sim") is not True and packet.get("edge_alert") is True:
         l2_channels["edge_alert"] = True
 
@@ -575,6 +672,9 @@ def _classify(
     l2_channels: dict[str, bool],
     l3_channels: dict[str, bool],
     l4_triggered: bool,
+    l2_layers: set[str] | None = None,
+    l5_fault: bool = False,
+    l5_plume: bool = False,
 ) -> tuple[str, bool]:
     if faulty_channels:
         return "Hardware / sensor fault", False
@@ -626,30 +726,57 @@ def _classify(
     ):
         return "Humidity / thermal drift", True
 
-    if gas_anomaly and noise_idx is not None and noise_idx < 70.0:
-        return "Combustion / chemical fumes", False
-
     baku_hour = timestamp.astimezone(BAKU).hour
+    noise_anomalous = (
+        "noise_idx" in l1_channels
+        or l2_channels.get("noise_idx", False)
+        or l3_channels.get("noise_idx", False)
+        or (noise_idx is not None and noise_idx > 68.0)
+    )
     if (
-        noise_idx is not None
-        and noise_idx > 68.0
+        7 <= baku_hour <= 21
+        and noise_anomalous
         and gas_ratio is not None
-        and gas_ratio < 0.78
-        and 7 <= baku_hour <= 21
+        and (
+            gas_ratio < 0.78
+            or l2_channels.get("gas_ratio", False)
+            or l3_channels.get("gas_ratio", False)
+        )
+        and gas_ratio >= 0.55
+        and (gas_change is None or gas_change > -0.16)
     ):
         return "Heavy traffic", False
+
+    if gas_anomaly and (
+        not noise_anomalous
+        or (gas_ratio is not None and gas_ratio < 0.55)
+        or (gas_change is not None and gas_change <= -0.16)
+    ):
+        return "Combustion / chemical fumes", False
 
     if (
         noise_peak is not None
         and noise_idx is not None
-        and noise_peak > 80.0
         and noise_peak - noise_idx >= 20.0
+        and (
+            noise_peak > 80.0
+            or l2_channels.get("noise_peak", False)
+            or l3_channels.get("noise_idx", False)
+        )
         and gas_ratio is not None
         and gas_ratio >= 0.65
     ):
         return "Horn / siren / impulsive noise", False
 
-    if l4_triggered:
+    if (
+        l4_triggered
+        or l1_channels
+        or l2_layers
+        or any(l2_channels.values())
+        or any(l3_channels.values())
+        or l5_fault
+        or l5_plume
+    ):
         return "General multivariate anomaly", False
     return "Normal", False
 
@@ -736,14 +863,28 @@ def process_packet(
             l2_channels,
             l3_channels,
             l4_triggered,
+            l2_layers=l2_layers,
+            l5_fault=l5_fault,
+            l5_plume=l5_plume,
         )
         if suppressed:
             event_label = "Humidity / thermal drift"
+        pending_l2 = any(
+            streak_node == node_id for streak_node, _channel in _l2_streaks
+        )
+        pending_l3 = any(
+            streak_node == node_id for streak_node, _channel in _l3_streaks
+        )
         _update_l3(
             packet,
             timestamp,
             is_fault=is_fault,
-            is_anomaly=event_label != "Normal" or bool(l1_channels or l2_layers or l3_layers),
+            is_anomaly=(
+                event_label != "Normal"
+                or bool(l1_channels or l2_layers or l3_layers)
+                or pending_l2
+                or pending_l3
+            ),
         )
         if not triggered_layers:
             event_label = "Normal"
