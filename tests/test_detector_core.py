@@ -118,6 +118,62 @@ def test_l1_requires_three_consecutive_packets_within_fifteen_seconds():
     assert "L1" not in result["triggered_layers"]
 
 
+def test_l1_latch_stays_triggered_for_sustained_packets():
+    results = [
+        process(packet(seconds=second, temp=36.0))
+        for second in (0, 5, 10, 15, 20, 25)
+    ]
+
+    assert "L1" not in results[0]["triggered_layers"]
+    assert "L1" not in results[1]["triggered_layers"]
+    assert all("L1" in result["triggered_layers"] for result in results[2:])
+
+
+def test_l1_gap_and_nonviolating_packet_reset_latch():
+    for second in (0, 5, 10):
+        result = process(packet(seconds=second, temp=36.0))
+    assert "L1" in result["triggered_layers"]
+
+    result = process(packet(seconds=26, temp=36.0))
+    assert "L1" not in result["triggered_layers"]
+    result = process(packet(seconds=31, temp=36.0))
+    assert "L1" not in result["triggered_layers"]
+    result = process(packet(seconds=36, temp=36.0))
+    assert "L1" in result["triggered_layers"]
+
+    result = process(packet(seconds=41, temp=20.0))
+    assert "L1" not in result["triggered_layers"]
+    for second in (46, 51):
+        result = process(packet(seconds=second, temp=36.0))
+        assert "L1" not in result["triggered_layers"]
+    result = process(packet(seconds=56, temp=36.0))
+    assert "L1" in result["triggered_layers"]
+
+
+def test_l2_channel_flags_are_exposed_only_during_replay():
+    ordinary = process_packet(
+        packet(seconds=0), now=START + timedelta(seconds=1)
+    )
+    replayed = process_packet(
+        packet(seconds=5),
+        now=START + timedelta(seconds=6),
+        replay_mode=True,
+    )
+    backfill = process_packet(
+        packet(seconds=10),
+        now=START + timedelta(seconds=11),
+        backfill=True,
+        replay_mode=True,
+    )
+
+    assert "l2_channels" not in ordinary
+    assert isinstance(replayed["l2_channels"], dict)
+    assert set(replayed["l2_channels"]) == {
+        "gas_ratio", "noise_idx", "noise_peak", "temp"
+    }
+    assert "l2_channels" not in backfill
+
+
 def test_simulated_l2_detects_directional_gas_ratio_drop():
     result = None
     for index in range(20):

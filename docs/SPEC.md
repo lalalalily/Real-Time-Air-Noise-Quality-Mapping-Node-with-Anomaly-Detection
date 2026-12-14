@@ -120,6 +120,7 @@ CREATE TABLE IF NOT EXISTS events (
     - Faulty channels are masked out before L1–L4 and immediately emit `Hardware / sensor fault`.
 - **L1 — Static Sustained Rules (3 consecutive packets / 15 s):**
     - `gas_ratio < 0.55` OR `noise_idx > 75.0` OR `temp > 35.0`.
+    - The initial latch requires three consecutive violating packets whose first-to-third span is no more than `15 s`. Once latched, it stays triggered as long as each next violating packet is no more than `15 s` after the previous packet. A gap over `15 s` or a non-violating packet resets the streak.
 - **L2 — Short-Window Edge Spike (60-sample / 5-min rolling window):**
     - If `sim == False`: trust `packet["edge_alert"]`.
     - If `sim == True`: compute directional modified z-score (`n >= 20`, `MAD > 0`):
@@ -129,14 +130,16 @@ CREATE TABLE IF NOT EXISTS events (
     - Keyed strictly **per `(node_id, baku_hour, is_weekend)`** (never shared across zones). Active once `n >= 30` and `MAD > 0`.
     - Directional score `> 3.5`: `(median - x) / (1.4826 * MAD)` for `gas_ratio`; `(x - median) / (1.4826 * MAD)` for `noise_idx` and `temp`.
     - Update L3 rolling buffers **only** from unflagged samples (`not is_fault and not is_anomaly`).
+- **L3/L4 training-row eligibility:** Training data is anomaly-free by construction. Exclude rows only for a bad/non-UTC timestamp, `edge_alert == True`, non-finite required sensor features, or `gas_raw` in `(0, 4095)`. Do not exclude rows based on the L1 threshold values (`gas_ratio < 0.55`, `noise_idx > 75.0`, `temp > 35.0`); legitimate highway rush-hour training samples are retained.
 - **L4 — Multivariate Isolation Forest (Calibrated Tail Threshold + Persistence):**
     - Feature vector: `[gas_ratio, noise_idx, noise_peak, temp, rh, sin(2*pi*h/24), cos(2*pi*h/24), is_weekend]`.
     - Fit `IsolationForest(n_estimators=100, contamination="auto", random_state=42)` on up to `50,000` clean subsampled training rows. Calibrate `score_threshold = np.percentile(train_decision_scores, 0.1)` (0.1st percentile) and cache fitted L3 + L4 state in `/app/data/detector_baseline.joblib` via `joblib`.
     - L4 triggers only if `score < score_threshold` for **3 consecutive packets (15 s)** OR immediately if corroborated by L2 or L3.
 - **L5 — Spatial Neighbor Check (`sim == True` only, in-memory Haversine):**
     - Neighbor radius: **`650 m`** (captures orthogonal `423–445 m` and diagonal `614 m` grid neighbors).
-    - Compare **baseline-normalized residuals** ($r_i = x_i - \text{node\_median}_i$) against the IDW-weighted residual of neighbors within `650 m` ($w_i = 1 / d_i^2$, with noise interpolated in the energy domain: $10 \log_{10}(\sum w_i 10^{L_i/10} / \sum w_i)$). An unsupported single-node residual spike is a hardware fault only when the anomaly is isolated to one sensor channel and L4 is not triggered; anomalies across multiple channels or corroborated by L4 are classified by the normal cross-sensor rules instead. A multi-neighbor residual shift can indicate a real plume.
-    - With one valid neighbor, an aligned IDW residual shift can indicate a shared shift; otherwise, the target residual is fault-like only when it is the node's sole anomalous sensor channel and L4 is not triggered. With two or more valid neighbors, at least two must support the IDW residual shift for plume classification.
+    - Compare **baseline-normalized residuals** ($r_i = x_i - \text{node\_median}_i$) against the IDW-weighted residual of neighbors within `650 m` ($w_i = 1 / d_i^2$, with noise interpolated in the energy domain: $10 \log_{10}(\sum w_i 10^{L_i/10} / \sum w_i)$). An unsupported single-node residual spike is a hardware fault only when the union of anomalous logical channels from L5 residuals, L2 flags, and L3 flags contains at most one channel and L4 is not triggered. Logical channels are `gas_ratio`, `noise`, and `temp`; both `noise_idx` and `noise_peak` map to `noise`. A multi-neighbor residual shift can indicate a real plume.
+    - With one valid neighbor, an aligned IDW residual shift can indicate a shared shift; otherwise, the target residual is fault-like only when the node's sole anomalous logical channel (including corroborating L2/L3 flags) is the only one and L4 is not triggered. With two or more valid neighbors, at least two must support the IDW residual shift for plume classification.
+- **Replay output:** When `process_packet(..., replay_mode=True, backfill=False)` returns a processed packet, include `l2_channels` as a channel-to-boolean mapping. This field is omitted for ordinary live processing and backfill.
 
 ---
 
@@ -144,7 +147,7 @@ CREATE TABLE IF NOT EXISTS events (
 
 Evaluate in strict order from top to bottom:
 
-1. **`Hardware / sensor fault`:** L0 fault triggered, or an L5 single-node residual spike on a simulated node is anomalous on at most one sensor channel and `l4_triggered` is false. If multiple channels are anomalous or L4 corroborates the reading, do not add an L5 spatial hardware fault; evaluate the remaining classifier rules normally.
+1. **`Hardware / sensor fault`:** L0 fault triggered, or an L5 single-node residual spike on a simulated node has at most one distinct anomalous logical channel in the union of L5 residual, L2, and L3 channel flags, and `l4_triggered` is false. Map `noise_idx` and `noise_peak` to the same logical `noise` channel. If multiple logical channels are anomalous or L4 corroborates the reading, do not add an L5 spatial hardware fault; evaluate the remaining classifier rules normally.
 2. **`Humidity / thermal drift` (suppressed):** L1–L4 triggered on `gas_ratio` alone while `rh > 85.0` or 5-min `temp` rise `> 3.0 °C`, and `abs(delta_gas_5m) < 0.15`. An active multivariate L4 trigger blocks this gas-only suppression.
 3. **`Combustion / chemical fumes`:** `gas_ratio` anomalous (`< 0.55` or L2/L3 drop) AND `noise_idx < 70.0`.
 4. **`Heavy traffic`:** `noise_idx > 68.0` AND `gas_ratio < 0.78` AND `7 <= baku_hour <= 21`.

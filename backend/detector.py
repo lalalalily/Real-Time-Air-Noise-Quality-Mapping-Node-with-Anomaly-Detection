@@ -100,12 +100,6 @@ def _clean_training_row(packet: dict[str, Any]) -> tuple[datetime, list[float]] 
         for field in (*L4_CHANNELS, "gas_raw")
     ):
         return None
-    if (
-        float(packet["gas_ratio"]) < 0.55
-        or float(packet["noise_idx"]) > 75.0
-        or float(packet["temp"]) > 35.0
-    ):
-        return None
     features = _feature_vector(packet, timestamp)
     return (timestamp, features) if features is not None else None
 
@@ -149,7 +143,6 @@ def initialize_detector(
             value = _finite_number(packet.get(channel))
             if value is not None:
                 buckets[channel].append(value)
-
     training_features = np.asarray([row[2] for row in clean_rows], dtype=float)
     model = IsolationForest(
         n_estimators=100, contamination="auto", random_state=42
@@ -169,6 +162,29 @@ def initialize_detector(
         },
         cache_path,
     )
+
+
+def _logical_anomalous_channels(
+    l5_channels: set[str],
+    l2_channels: dict[str, bool],
+    l3_channels: dict[str, bool],
+) -> set[str]:
+    logical_channels = {
+        "gas_ratio": "gas_ratio",
+        "noise_idx": "noise",
+        "noise_peak": "noise",
+        "noise": "noise",
+        "temp": "temp",
+    }
+    anomalous = {
+        logical_channels[channel]
+        for channel in l5_channels
+        if channel in logical_channels
+    }
+    for channel, triggered in (*l2_channels.items(), *l3_channels.items()):
+        if triggered and channel in logical_channels:
+            anomalous.add(logical_channels[channel])
+    return anomalous
 
 
 def save_detector_baseline(
@@ -480,10 +496,11 @@ def _l1_results(
             continue
 
         previous = _l1_streaks.get(key)
-        if (
-            previous is None
-            or (timestamp - previous[2]).total_seconds() > 15
-            or (timestamp - previous[1]).total_seconds() > 15
+        if previous is None or (timestamp - previous[2]).total_seconds() > 15:
+            count, start = 1, timestamp
+        elif (
+            previous[0] < 3
+            and (timestamp - previous[1]).total_seconds() > 15
         ):
             count, start = 1, timestamp
         else:
@@ -688,8 +705,11 @@ def process_packet(
             ),
         )
         l5_fault, l5_plume, anomalous_channels = _l5_result(packet, timestamp)
+        logical_anomalous_channels = _logical_anomalous_channels(
+            anomalous_channels, l2_channels, l3_channels
+        )
         isolated_l5_fault = (
-            l5_fault and len(anomalous_channels) <= 1 and not l4_triggered
+            l5_fault and len(logical_anomalous_channels) <= 1 and not l4_triggered
         )
         if isolated_l5_fault:
             is_fault = True
@@ -736,4 +756,6 @@ def process_packet(
             "event_label": event_label,
         }
     )
+    if replay_mode and not backfill:
+        result["l2_channels"] = l2_channels
     return result

@@ -155,6 +155,18 @@ def test_l4_uses_calibrated_threshold_and_three_packet_persistence(tmp_path):
     assert "L4" in after_three["triggered_layers"]
 
 
+def test_clean_training_row_keeps_rows_outside_l1_thresholds():
+    sample = packet(
+        gas_ratio=0.50,
+        gas_raw=2048,
+        noise_idx=80.0,
+        noise_peak=85.0,
+        temp=36.0,
+    )
+
+    assert detector._clean_training_row(sample) is not None
+
+
 def test_packet_timestamp_rejects_naive_iso_timestamp():
     with pytest.raises(ValueError, match="ISO-8601 UTC"):
         detector._packet_timestamp("2026-12-13T04:00:00")
@@ -281,6 +293,88 @@ def test_l5_single_neighbor_spike_is_classified_as_fault():
     assert result["is_fault"] is True
     assert result["event_label"] == "Hardware / sensor fault"
     assert "L5" in result["triggered_layers"]
+
+
+def test_l5_isolation_uses_union_of_logical_l2_l3_and_l5_channels(monkeypatch):
+    monkeypatch.setattr(
+        detector,
+        "_rolling_results",
+        lambda *_args, **_kwargs: (
+            {"L2"},
+            {
+                "gas_ratio": True,
+                "noise_idx": False,
+                "noise_peak": False,
+                "temp": False,
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        detector,
+        "_l3_results",
+        lambda *_args, **_kwargs: (
+            set(),
+            {"gas_ratio": False, "noise_idx": False, "temp": True},
+        ),
+    )
+    monkeypatch.setattr(
+        detector, "_l4_result", lambda *_args, **_kwargs: False
+    )
+    monkeypatch.setattr(
+        detector,
+        "_l5_result",
+        lambda *_args, **_kwargs: (True, False, {"noise_idx"}),
+    )
+
+    result = detector.process_packet(
+        packet("sim-00", noise_idx=60.5),
+        now=START + timedelta(seconds=1),
+    )
+
+    assert result["is_fault"] is False
+    assert result["event_label"] == "Combustion / chemical fumes"
+
+
+def test_l5_noise_index_and_peak_count_as_one_logical_channel(monkeypatch):
+    monkeypatch.setattr(
+        detector,
+        "_rolling_results",
+        lambda *_args, **_kwargs: (
+            set(),
+            {
+                "gas_ratio": False,
+                "noise_idx": False,
+                "noise_peak": False,
+                "temp": False,
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        detector,
+        "_l3_results",
+        lambda *_args, **_kwargs: (
+            set(),
+            {"gas_ratio": False, "noise_idx": False, "temp": False},
+        ),
+    )
+    monkeypatch.setattr(
+        detector, "_l4_result", lambda *_args, **_kwargs: False
+    )
+    monkeypatch.setattr(
+        detector,
+        "_l5_result",
+        lambda *_args, **_kwargs: (
+            True, False, {"noise_idx", "noise_peak"}
+        ),
+    )
+
+    result = detector.process_packet(
+        packet("sim-00", noise_idx=60.5, noise_peak=90.0),
+        now=START + timedelta(seconds=1),
+    )
+
+    assert result["is_fault"] is True
+    assert result["event_label"] == "Hardware / sensor fault"
 
 
 def test_l5_multichannel_spike_is_classified_as_combustion():
