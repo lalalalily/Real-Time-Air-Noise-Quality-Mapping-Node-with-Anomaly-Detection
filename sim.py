@@ -38,6 +38,10 @@ EVENT_LABELS = (
     "Horn / siren / impulsive noise",
     "General multivariate anomaly",
 )
+DATASET_EVENT_LABELS = EVENT_LABELS + (
+    "Hardware / sensor fault",
+    "Humidity / thermal drift",
+)
 
 
 @dataclass(frozen=True)
@@ -47,6 +51,11 @@ class SyntheticEvent:
     nodes: tuple[int, ...]
     start_step: int
     end_step: int
+    local: bool = False
+    primary_node: int | None = None
+    attenuations: tuple[float, ...] = ()
+    subtype: str | None = None
+    step_effects: tuple[dict[str, float], ...] = ()
 
 
 class SimulationClock:
@@ -75,6 +84,20 @@ def node_coordinates(index: int) -> tuple[float, float]:
     )
 
 
+def node_distance_m(first: int, second: int) -> float:
+    lat1, lon1 = node_coordinates(first)
+    lat2, lon2 = node_coordinates(second)
+    radius = 6_371_000.0
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    delta_phi = math.radians(lat2 - lat1)
+    delta_lambda = math.radians(lon2 - lon1)
+    haversine = (
+        math.sin(delta_phi / 2.0) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(delta_lambda / 2.0) ** 2
+    )
+    return 2.0 * radius * math.asin(math.sqrt(haversine))
+
+
 def rush_hour_intensity(timestamp: datetime) -> float:
     local_time = timestamp.astimezone(BAKU)
     hour = local_time.hour + local_time.minute / 60 + local_time.second / 3600
@@ -89,39 +112,94 @@ def make_packet(
     seq: int,
     rng: random.Random,
     event: SyntheticEvent | None = None,
+    event_effects: dict[str, float] | None = None,
+    attenuation: float = 1.0,
 ) -> dict:
     _, base_gas_ratio, base_noise = ZONES[index % 4]
     rush = rush_hour_intensity(timestamp)
-    gas_ratio = min(1.0, max(0.0, base_gas_ratio - 0.08 * rush + rng.gauss(0, 0.012)))
+    gas_ratio = min(1.20, max(0.0, base_gas_ratio - 0.08 * rush + rng.gauss(0, 0.012)))
     noise_idx = min(100.0, max(0.0, base_noise + 14.0 * rush + rng.gauss(0, 2.0)))
-    temp = 18.0 + 7.0 * math.sin(2 * math.pi * (timestamp.hour / 24)) + rng.gauss(0, 0.8)
+    hour = (
+        timestamp.hour
+        + timestamp.minute / 60.0
+        + timestamp.second / 3600.0
+        + timestamp.microsecond / 3_600_000_000.0
+    )
+    temp = 18.0 + 7.0 * math.sin(2 * math.pi * (hour / 24)) + rng.gauss(0, 0.8)
     rh = min(100.0, max(20.0, 58.0 + rng.gauss(0, 5.0)))
     noise_hits = 0
     event_id = None
+    noise_peak_delta = 0.0
 
     if event is not None:
         event_id = event.event_id
-        if event.label == "Combustion / chemical fumes":
-            gas_ratio = rng.uniform(0.38, 0.52)
-            noise_idx = min(noise_idx, 65.0)
-        elif event.label == "Heavy traffic":
-            gas_ratio = rng.uniform(0.65, 0.77)
-            noise_idx = rng.uniform(72.0, 79.0)
-        elif event.label == "Horn / siren / impulsive noise":
-            gas_ratio = max(gas_ratio, 0.70)
-            noise_idx = min(noise_idx, 65.0)
-            noise_hits = rng.randint(1, 4)
-        else:
-            temp = rng.uniform(38.0, 43.0)
-            rh = rng.uniform(25.0, 45.0)
-            noise_idx = min(noise_idx, 65.0)
+        if event_effects is None:
+            if event.label == "Combustion / chemical fumes":
+                event_effects = {
+                    "gas_factor": rng.uniform(0.55, 0.70),
+                    "temp_delta": rng.uniform(2.0, 4.0),
+                }
+            elif event.label == "Heavy traffic":
+                event_effects = {
+                    "noise_delta": rng.uniform(10.0, 18.0),
+                    "gas_delta": -rng.uniform(0.06, 0.12),
+                }
+            elif event.label == "Horn / siren / impulsive noise":
+                event_effects = {"noise_peak_delta": rng.uniform(22.0, 35.0)}
+            elif event.label == "General multivariate anomaly":
+                event_effects = {
+                    "temp_delta": rng.uniform(8.0, 15.0),
+                    "rh_delta": rng.uniform(15.0, 25.0),
+                    "noise_delta": rng.uniform(4.0, 8.0),
+                }
+            elif event.label == "Hardware / sensor fault":
+                if event.subtype == "flatline":
+                    event_effects = {
+                        "gas_ratio": rng.uniform(0.55, 0.95),
+                        "noise_idx": rng.uniform(35.0, 75.0),
+                    }
+                else:
+                    event_effects = {}
+            elif event.label == "Humidity / thermal drift":
+                event_effects = {"rh": rng.uniform(88.0, 95.0)}
 
+        if event.label == "Combustion / chemical fumes":
+            gas_ratio += gas_ratio * (event_effects["gas_factor"] - 1.0) * attenuation
+            temp += event_effects["temp_delta"] * attenuation
+        elif event.label == "Heavy traffic":
+            gas_ratio += event_effects["gas_delta"] * attenuation
+            noise_idx += event_effects["noise_delta"] * attenuation
+        elif event.label == "Horn / siren / impulsive noise":
+            noise_hits = rng.randint(1, 4)
+            noise_peak_delta = event_effects["noise_peak_delta"]
+        elif event.label == "General multivariate anomaly":
+            temp += event_effects["temp_delta"]
+            rh += event_effects["rh_delta"]
+            noise_idx += event_effects["noise_delta"]
+        elif event.label == "Hardware / sensor fault":
+            if event.subtype == "flatline":
+                gas_ratio = event_effects["gas_ratio"]
+                noise_idx = event_effects["noise_idx"]
+            elif event.subtype == "rail":
+                gas_ratio = 1.25
+            elif event.subtype == "temp_spike":
+                temp += 15.0
+        elif event.label == "Humidity / thermal drift":
+            rh = event_effects["rh"]
+            gas_ratio += event_effects.get("gas_delta", 0.0)
+
+    gas_ratio = min(
+        1.25 if event is not None and event.subtype == "rail" else 1.20,
+        max(0.0, gas_ratio),
+    )
     gas_voltage = min(2.50, max(0.0, gas_ratio * 2.00))
     gas_raw = round((gas_voltage / 2.50) * 4095)
     noise_idx = round(noise_idx, 2)
     noise_peak = max(noise_idx, round(noise_idx + abs(rng.gauss(0, 3.0)), 2))
     if event is not None and event.label == "Horn / siren / impulsive noise":
-        noise_peak = max(noise_peak, round(noise_idx + rng.uniform(22.0, 35.0), 2))
+        noise_peak = max(noise_peak, round(noise_idx + noise_peak_delta, 2))
+    if event is not None and event.label == "Hardware / sensor fault" and event.subtype == "rail":
+        gas_raw = 4095
 
     lat, lon = node_coordinates(index)
     packet = {
@@ -158,21 +236,130 @@ def make_events(
         raise ValueError("events cannot exceed the number of simulation steps")
 
     rng = random.Random(seed)
+    if event_count >= 40:
+        labels: list[tuple[str, str | None]] = []
+        hardware_subtypes = ["flatline"] * 3 + ["rail"] * 3 + ["temp_spike"] * 3
+        rng.shuffle(hardware_subtypes)
+        labels.extend((DATASET_EVENT_LABELS[4], subtype) for subtype in hardware_subtypes)
+        labels.extend((DATASET_EVENT_LABELS[5], None) for _ in range(9))
+        original_count = event_count - 18
+        labels.extend(
+            (EVENT_LABELS[index % len(EVENT_LABELS)], None)
+            for index in range(original_count)
+        )
+        rng.shuffle(labels)
+    else:
+        labels = [(rng.choice(EVENT_LABELS), None) for _ in range(event_count)]
+
     events: list[SyntheticEvent] = []
     schedule: dict[tuple[int, int], SyntheticEvent] = {}
-    for event_number in range(event_count):
+    occupied_steps: set[int] = set()
+    start_utc = start.astimezone(UTC)
+
+    def valid_traffic_step(step: int, duration: int) -> bool:
+        first = start_utc + timedelta(seconds=step * STEP_SECONDS)
+        last = start_utc + timedelta(seconds=(step + duration - 1) * STEP_SECONDS)
+        return (
+            7 <= first.astimezone(BAKU).hour <= 21
+            and 7 <= last.astimezone(BAKU).hour <= 21
+        )
+
+    def available(starts: range, duration: int, traffic_only: bool) -> list[int]:
+        return [
+            step for step in starts
+            if step + duration <= total_steps
+            and (not traffic_only or valid_traffic_step(step, duration))
+            and not any(active in occupied_steps
+                        for active in range(step, step + duration))
+        ]
+
+    for event_number, (label, subtype) in enumerate(labels):
         segment_start = event_number * total_steps // event_count
         segment_end = (event_number + 1) * total_steps // event_count
-        start_step = rng.randrange(segment_start, segment_end)
-        duration = min(rng.randint(6, 18), total_steps - start_step)
-        node_count = rng.randint(1, 3)
-        nodes = tuple(sorted(rng.sample(range(NODE_COUNT), node_count)))
+        if label == "Humidity / thermal drift":
+            duration = rng.randint(24, 48)
+        elif label == "Hardware / sensor fault" and subtype == "flatline":
+            duration = rng.randint(12, 18)
+        else:
+            duration = rng.randint(6, 18)
+        duration = min(duration, total_steps)
+        traffic_only = label == "Heavy traffic"
+        starts = available(range(segment_start, segment_end), duration, traffic_only)
+        if not starts:
+            starts = available(range(total_steps - duration + 1), duration, traffic_only)
+        if not starts:
+            raise ValueError("unable to schedule event within the requested simulation period")
+        start_step = rng.choice(starts)
+        end_step = start_step + duration
+        for active_step in range(start_step, end_step):
+            occupied_steps.add(active_step)
+
+        primary = rng.randrange(NODE_COUNT)
+        local = (
+            label in ("Combustion / chemical fumes", "Heavy traffic")
+            and rng.random() < 0.20
+        )
+        if label in ("Combustion / chemical fumes", "Heavy traffic") and not local:
+            nodes = tuple(sorted(
+                node for node in range(NODE_COUNT)
+                if node == primary or node_distance_m(primary, node) <= 450.0
+            ))
+        else:
+            nodes = (primary,)
+        attenuations = tuple(
+            1.0 if node == primary
+            else max(0.0, 1.0 - node_distance_m(primary, node) / 900.0)
+            for node in nodes
+        )
+
+        if label == "Hardware / sensor fault" and subtype == "flatline":
+            shared_effect = {
+                "gas_ratio": rng.uniform(0.55, 0.95),
+                "noise_idx": rng.uniform(35.0, 75.0),
+            }
+            step_effects = tuple(dict(shared_effect) for _ in range(duration))
+        else:
+            step_effects = []
+            for tick in range(duration):
+                if label == "Combustion / chemical fumes":
+                    effect = {
+                        "gas_factor": rng.uniform(0.55, 0.70),
+                        "temp_delta": rng.uniform(2.0, 4.0),
+                    }
+                elif label == "Heavy traffic":
+                    effect = {
+                        "noise_delta": rng.uniform(10.0, 18.0),
+                        "gas_delta": -rng.uniform(0.06, 0.12),
+                    }
+                elif label == "Horn / siren / impulsive noise":
+                    effect = {"noise_peak_delta": rng.uniform(22.0, 35.0)}
+                elif label == "General multivariate anomaly":
+                    effect = {
+                        "temp_delta": rng.uniform(8.0, 15.0),
+                        "rh_delta": rng.uniform(15.0, 25.0),
+                        "noise_delta": rng.uniform(4.0, 8.0),
+                    }
+                elif label == "Hardware / sensor fault":
+                    effect = {}
+                else:
+                    effect = {
+                        "rh": rng.uniform(88.0, 95.0),
+                        "gas_delta": -0.10 * tick / max(1, duration - 1),
+                    }
+                step_effects.append(effect)
+            step_effects = tuple(step_effects)
+
         event = SyntheticEvent(
             event_id=event_number + 1,
-            label=rng.choice(EVENT_LABELS),
+            label=label,
             nodes=nodes,
             start_step=start_step,
-            end_step=start_step + duration,
+            end_step=end_step,
+            local=local,
+            primary_node=primary,
+            attenuations=attenuations,
+            subtype=subtype,
+            step_effects=step_effects,
         )
         events.append(event)
         for step in range(event.start_step, event.end_step):
@@ -189,12 +376,14 @@ def event_labels(events: list[SyntheticEvent], start: datetime) -> list[dict]:
                 "event_id": event.event_id,
                 "label": event.label,
                 "nodes": ["sim-{0:02d}".format(node) for node in event.nodes],
+                "local": event.local,
                 "start_ts": utc_timestamp(
                     start + timedelta(seconds=event.start_step * STEP_SECONDS)
                 ),
                 "end_ts": utc_timestamp(
                     start + timedelta(seconds=(event.end_step - 1) * STEP_SECONDS)
                 ),
+                **({"subtype": event.subtype} if event.subtype is not None else {}),
             }
         )
     return labels
@@ -260,7 +449,21 @@ def write_dataset(
         for step in range(steps):
             for node in range(NODE_COUNT):
                 seq += 1
-                packet = make_packet(node, clock.now, seq, rng, schedule.get((step, node)))
+                event = schedule.get((step, node))
+                if event is None:
+                    packet = make_packet(node, clock.now, seq, rng)
+                else:
+                    event_effects = event.step_effects[step - event.start_step]
+                    attenuation = event.attenuations[event.nodes.index(node)]
+                    packet = make_packet(
+                        node,
+                        clock.now,
+                        seq,
+                        rng,
+                        event,
+                        event_effects,
+                        attenuation,
+                    )
                 dataset.write(json.dumps(packet, separators=(",", ":"), allow_nan=False))
                 dataset.write("\n")
             clock.advance()
