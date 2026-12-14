@@ -98,6 +98,41 @@ def merge_episodes(predictions: Iterable[dict], merge_labels: bool = False,
     return episodes
 
 
+def confusion_matrix(targets: Iterable[dict], episodes: Iterable[dict]) -> dict:
+    target_list = list(targets)
+    episode_list = list(episodes)
+    ground_labels = sorted({target["label"] for target in target_list})
+    predicted_labels = sorted({
+        episode["event_label"] for episode in episode_list
+        if episode["event_label"] != "Normal"
+    })
+    columns = predicted_labels + ["None"]
+    matrix = {ground: {column: 0 for column in columns} for ground in ground_labels}
+    for target in target_list:
+        overlapping = [
+            episode for episode in episode_list
+            if episode["node_id"] == target["node_id"]
+            and intervals_overlap(
+                target["start_ts"] - timedelta(seconds=15),
+                target["end_ts"] + timedelta(seconds=15),
+                episode["start_ts"],
+                episode["end_ts"],
+            )
+        ]
+        if not overlapping:
+            matrix[target["label"]]["None"] += 1
+            continue
+        earliest = min(
+            overlapping,
+            key=lambda episode: (
+                episode["start_ts"],
+                -(episode["end_ts"] - episode["start_ts"]).total_seconds(),
+            ),
+        )
+        matrix[target["label"]][earliest["event_label"]] += 1
+    return {"labels": ground_labels, "columns": columns, "rows": matrix}
+
+
 def intervals_overlap(start_a: datetime, end_a: datetime,
                      start_b: datetime, end_b: datetime) -> bool:
     return start_a <= end_b and start_b <= end_a
@@ -208,7 +243,13 @@ def replay(test_packets: list[dict], config: str) -> list[dict]:
         ),
     )
     predictions = []
-    all_predictions = {"A": [], "B": [], "C": [], "D": []} if config == "ALL" else None
+    all_predictions = {
+        "A": [],
+        "B": [],
+        "C": [],
+        "D": [],
+        "_diagnostics": [],
+    } if config == "ALL" else None
     for packet in ordered:
         timestamp = parse_timestamp(packet["ts"])
         result = detector.process_packet(
@@ -218,6 +259,12 @@ def replay(test_packets: list[dict], config: str) -> list[dict]:
             continue
         layers = set(result["triggered_layers"].split(",")) if result["triggered_layers"] else set()
         if all_predictions is not None:
+            all_predictions["_diagnostics"].append({
+                "node_id": packet["node_id"],
+                "ts": timestamp,
+                "triggered_layers": result["triggered_layers"],
+                "event_label": result["event_label"],
+            })
             for output_config, layer in (("A", "L1"), ("B", "L2"), ("C", "L3")):
                 all_predictions[output_config].append({
                     "node_id": packet["node_id"],
@@ -276,6 +323,8 @@ def main() -> int:
     parser.add_argument("--test", default="data/test_data.jsonl")
     parser.add_argument("--labels", default="data/test_labels.json")
     parser.add_argument("--out-json")
+    parser.add_argument("--diagnose", action="store_true",
+                        help="Print missed-target and false-alarm diagnostics")
     args = parser.parse_args()
 
     test_packets = load_jsonl(args.test)
@@ -302,6 +351,8 @@ def main() -> int:
 
     d_predictions = config_predictions["D"]
     d_episodes = merge_episodes(d_predictions, merge_labels=True)
+    binary_d_episodes = merge_episodes(d_predictions, merge_labels=False)
+    matrix_result = confusion_matrix(targets, d_episodes)
     classes = sorted({
         target["label"] for target in targets
     } | {
@@ -360,14 +411,144 @@ def main() -> int:
     ]))
     print()
     print("## Table 2 - Config D Confusion Matrix")
-    header = ["Ground Truth / Predicted"] + classes
+    header = ["Ground Truth / Predicted"] + matrix_result["columns"]
     matrix_rows = []
-    for ground in classes:
+    for ground in matrix_result["labels"]:
         matrix_rows.append({
             "Ground Truth / Predicted": ground,
-            **{predicted: confusion[ground][predicted] for predicted in classes},
+            **{predicted: matrix_result["rows"][ground][predicted]
+               for predicted in matrix_result["columns"]},
         })
     print(markdown_table(matrix_rows, header))
+
+    if args.diagnose:
+        b_episodes = merge_episodes(config_predictions["B"], merge_labels=False)
+        d_binary_episodes = merge_episodes(d_predictions, merge_labels=False)
+        missed_targets = []
+        normal_fired_count = 0
+        diagnostics = config_predictions["_diagnostics"]
+        for target in targets:
+            b_match = match_targets([target], b_episodes, require_label=False)[0] > 0
+            d_match = match_targets([target], d_binary_episodes, require_label=False)[0] > 0
+            if not (b_match and not d_match):
+                continue
+            window_start = target["start_ts"] - timedelta(seconds=15)
+            window_end = target["end_ts"] + timedelta(seconds=15)
+            packets = [
+                detail for detail in diagnostics
+                if detail["node_id"] == target["node_id"]
+                and window_start <= detail["ts"] <= window_end
+            ]
+            packets.sort(key=lambda detail: detail["ts"])
+            missed_targets.append({
+                "event_id": target["event_id"],
+                "node": target["node_id"],
+                "label": target["label"],
+                "packets": packets,
+            })
+            if any(detail["triggered_layers"] and detail["event_label"] == "Normal"
+                   for detail in packets):
+                normal_fired_count += 1
+
+        print()
+        print("## Diagnosed Missed Targets (Config B matched / Config D missed)")
+        print(f"Targets with fired layers but Normal event_label: {normal_fired_count}")
+        for missed in missed_targets:
+            print(
+                f"\n- event_id={missed['event_id']}, "
+                f"node={missed['node']}, label={missed['label']}"
+            )
+            packet_rows = []
+            for detail in missed["packets"]:
+                packet_rows.append({
+                    "UTC": detail["ts"].isoformat().replace("+00:00", "Z"),
+                    "Triggered layers": detail["triggered_layers"] or "None",
+                    "event_label": detail["event_label"],
+                })
+            if packet_rows:
+                print(markdown_table(packet_rows, ["UTC", "Triggered layers", "event_label"]))
+            else:
+                print("No packets in the diagnostic window.")
+
+        unmatched = list(d_binary_episodes)
+        for target in targets:
+            for index, episode in enumerate(unmatched):
+                if episode["node_id"] != target["node_id"]:
+                    continue
+                if intervals_overlap(
+                    target["start_ts"] - timedelta(seconds=15),
+                    target["end_ts"] + timedelta(seconds=15),
+                    episode["start_ts"],
+                    episode["end_ts"],
+                ):
+                    unmatched.pop(index)
+                    break
+
+        attribution_rows = []
+        label_layer_counts = {}
+        zone_counts = {}
+        hour_counts = {}
+        for episode in unmatched:
+            node_id = episode["node_id"]
+            try:
+                node_index = int(node_id.rsplit("-", 1)[1])
+                zone = node_index % 4
+            except (TypeError, ValueError, IndexError):
+                zone = "unknown"
+            hour = episode["start_ts"].astimezone(UTC).hour
+            episode_packets = [
+                detail for detail in diagnostics
+                if detail["node_id"] == node_id
+                and episode["start_ts"] <= detail["ts"] <= episode["end_ts"]
+            ]
+            layer_set = sorted({
+                layer
+                for detail in episode_packets
+                for layer in (detail["triggered_layers"].split(",")
+                              if detail["triggered_layers"] else [])
+            })
+            layer_text = ",".join(layer_set) if layer_set else "None"
+            attribution_rows.append({
+                "Episode": episode["start_ts"].isoformat().replace("+00:00", "Z"),
+                "Node": node_id,
+                "Zone": zone,
+                "UTC hour": hour,
+                "Predicted label": episode["event_label"],
+                "Layer set": layer_text,
+            })
+            key = (episode["event_label"], layer_text)
+            label_layer_counts[key] = label_layer_counts.get(key, 0) + 1
+            zone_counts[zone] = zone_counts.get(zone, 0) + 1
+            hour_counts[hour] = hour_counts.get(hour, 0) + 1
+
+        print()
+        print("## Diagnosed Config D False-Positive Episodes")
+        if attribution_rows:
+            print(markdown_table(
+                attribution_rows,
+                ["Episode", "Node", "Zone", "UTC hour", "Predicted label", "Layer set"],
+            ))
+        else:
+            print("No Config D false-positive episodes.")
+        print("\n### False Alarms by (Predicted Label, Layer Set)")
+        print(markdown_table(
+            [{"Predicted label": key[0], "Layer set": key[1], "Count": count}
+             for key, count in sorted(label_layer_counts.items())],
+            ["Predicted label", "Layer set", "Count"],
+        ))
+        print("\n### False Alarms by Node Zone")
+        print(markdown_table(
+            [{"Zone": zone, "Count": count}
+             for zone, count in sorted(zone_counts.items(), key=lambda item: str(item[0]))],
+            ["Zone", "Count"],
+        ))
+        print("\n### False Alarms by UTC Hour")
+        print(markdown_table(
+            [{"UTC hour": hour, "Count": count}
+             for hour, count in sorted(hour_counts.items())],
+            ["UTC hour", "Count"],
+        ))
+        print("\nL2 channel attribution: unavailable; process_packet results expose triggered_layers but no individual L2 channel flags.")
 
     results = {
         "table1": table1,
