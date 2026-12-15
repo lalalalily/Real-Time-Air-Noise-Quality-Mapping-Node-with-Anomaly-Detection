@@ -46,7 +46,6 @@ def prime_baseline(node_id):
         "gas_ratio": deque([0.79, 0.81] * 30, maxlen=detector.L3_WINDOW_SIZE),
         "noise_idx": deque([40.0, 41.0] * 30, maxlen=detector.L3_WINDOW_SIZE),
         "temp": deque([19.9, 20.1] * 30, maxlen=detector.L3_WINDOW_SIZE),
-        "rh": deque([59.5, 60.5] * 30, maxlen=detector.L3_WINDOW_SIZE),
     }
 
 
@@ -206,23 +205,38 @@ def test_l2_strong_directional_score_fires_immediately():
     assert flags["gas_ratio"] is True
 
 
-def test_l5_noise_temp_and_rh_use_requested_minimum_scales():
+def test_l5_uses_three_channel_minimum_scales_and_excludes_rh():
     prime_baseline("sim-00")
     detector._spatial_history["sim-01"] = {
         "timestamp": START,
         "lat": 40.5897,
         "lon": 49.6736,
-        "residuals": {"gas_ratio": 0.0, "noise_idx": 0.0, "temp": 0.0, "rh": 0.0},
+        "residuals": {"gas_ratio": 0.0, "noise_idx": 0.0, "temp": 0.0},
     }
 
+    below_scales = detector._l5_result(
+        packet("sim-00", gas_ratio=0.71, noise_idx=48.4, temp=25.0),
+        START + timedelta(seconds=1),
+    )
+    assert below_scales[2] == set()
+
+    detector.reset_detector_state()
+    prime_baseline("sim-00")
+    detector._spatial_history["sim-01"] = {
+        "timestamp": START,
+        "lat": 40.5897,
+        "lon": 49.6736,
+        "residuals": {"gas_ratio": 0.0, "noise_idx": 0.0, "temp": 0.0},
+    }
     is_fault, is_plume, anomalous = detector._l5_result(
-        packet("sim-00", noise_idx=45.0, temp=22.5, rh=73.0),
+        packet("sim-00", gas_ratio=0.69, noise_idx=48.6, temp=25.1, rh=95.0),
         START + timedelta(seconds=1),
     )
 
     assert is_fault is True
     assert is_plume is False
-    assert anomalous == {"noise_idx", "temp", "rh"}
+    assert anomalous == {"gas_ratio", "noise_idx", "temp"}
+    assert "rh" not in detector._spatial_history["sim-00"]["residuals"]
 
 
 def _training_rows(path: Path):
@@ -457,10 +471,12 @@ def test_l5_distinguishes_single_node_fault_from_neighbor_plume():
         packet("sim-04", seconds=0, lat=40.5937),
         now=START + timedelta(seconds=1),
     )
-    fault = detector.process_packet(
-        packet("sim-00", seconds=5, noise_idx=60.5, noise_peak=65.0),
-        now=START + timedelta(seconds=6),
-    )
+    fault = None
+    for seconds in (5, 10, 15):
+        fault = detector.process_packet(
+            packet("sim-00", seconds=seconds, noise_idx=60.5, noise_peak=65.0),
+            now=START + timedelta(seconds=seconds + 1),
+        )
 
     assert fault["is_fault"] is True
     assert fault["event_label"] == "Hardware / sensor fault"
@@ -526,10 +542,12 @@ def test_l5_single_neighbor_spike_is_classified_as_fault():
         "residuals": {"noise_idx": 0.0},
     }
 
-    result = detector.process_packet(
-        packet("sim-00", noise_idx=60.5, noise_peak=65.0),
-        now=START + timedelta(seconds=1),
-    )
+    result = None
+    for seconds in (0, 5, 10):
+        result = detector.process_packet(
+            packet("sim-00", seconds=seconds, noise_idx=60.5, noise_peak=65.0),
+            now=START + timedelta(seconds=seconds + 1),
+        )
 
     assert result["is_fault"] is True
     assert result["event_label"] == "Hardware / sensor fault"
@@ -609,10 +627,12 @@ def test_l5_noise_index_and_peak_count_as_one_logical_channel(monkeypatch):
         ),
     )
 
-    result = detector.process_packet(
-        packet("sim-00", noise_idx=60.5, noise_peak=90.0),
-        now=START + timedelta(seconds=1),
-    )
+    result = None
+    for seconds in (0, 5, 10):
+        result = detector.process_packet(
+            packet("sim-00", seconds=seconds, noise_idx=60.5, noise_peak=90.0),
+            now=START + timedelta(seconds=seconds + 1),
+        )
 
     assert result["is_fault"] is True
     assert result["event_label"] == "Hardware / sensor fault"
@@ -697,40 +717,139 @@ def test_l5_residuals_use_each_nodes_own_baseline():
     assert detector._spatial_history["sim-01"]["residuals"]["noise_idx"] == 0.5
 
 
-def test_l5_includes_rh_and_prevents_multichannel_fault_isolation():
-    prime_baseline("sim-00")
-    detector._spatial_history["sim-01"] = {
-        "timestamp": START,
-        "lat": 40.5897,
-        "lon": 49.6736,
-        "residuals": {
-            "gas_ratio": 0.0,
-            "noise_idx": 0.0,
-            "temp": 0.0,
-            "rh": 0.0,
-        },
-    }
-
-    is_fault, is_plume, anomalous = detector._l5_result(
-        packet("sim-00", rh=80.0),
-        START + timedelta(seconds=1),
+def test_isolated_l5_candidates_are_suppressed_until_the_third_packet(monkeypatch):
+    monkeypatch.setattr(
+        detector,
+        "_rolling_results",
+        lambda *_args, **_kwargs: (
+            set(),
+            {
+                "gas_ratio": False,
+                "noise_idx": False,
+                "noise_peak": False,
+                "temp": False,
+            },
+        ),
     )
-    assert is_fault is True
-    assert is_plume is False
-    assert anomalous == {"rh"}
+    monkeypatch.setattr(
+        detector,
+        "_l3_results",
+        lambda *_args, **_kwargs: (
+            set(),
+            {"gas_ratio": False, "noise_idx": False, "temp": False},
+        ),
+    )
+    monkeypatch.setattr(detector, "_l4_result", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(
+        detector,
+        "_l5_result",
+        lambda *_args, **_kwargs: (True, False, {"noise_idx"}),
+    )
+
+    results = [
+        detector.process_packet(
+            packet("sim-00", seconds=seconds),
+            now=START + timedelta(seconds=seconds + 1),
+        )
+        for seconds in (0, 5, 10)
+    ]
+
+    for result in results[:2]:
+        assert result["is_fault"] is False
+        assert "L5" not in result["triggered_layers"]
+        assert result["event_label"] == "Normal"
+    assert results[2]["is_fault"] is True
+    assert results[2]["event_label"] == "Hardware / sensor fault"
+    assert "L5" in results[2]["triggered_layers"]
+
+
+def test_backfill_does_not_change_isolated_l5_persistence_and_reset_clears_it():
+    detector._l5_isolated_streaks["sim-00"] = (2, START)
+
+    detector.process_packet(packet("sim-00"), backfill=True)
+
+    assert detector._l5_isolated_streaks == {"sim-00": (2, START)}
+    detector.reset_detector_state()
+    assert detector._l5_isolated_streaks == {}
+
+
+def test_isolated_l5_persistence_resets_on_long_gaps_and_non_candidates(monkeypatch):
+    monkeypatch.setattr(
+        detector,
+        "_rolling_results",
+        lambda *_args, **_kwargs: (
+            set(),
+            {
+                "gas_ratio": False,
+                "noise_idx": False,
+                "noise_peak": False,
+                "temp": False,
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        detector,
+        "_l3_results",
+        lambda *_args, **_kwargs: (
+            set(),
+            {"gas_ratio": False, "noise_idx": False, "temp": False},
+        ),
+    )
+    monkeypatch.setattr(detector, "_l4_result", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(
+        detector, "_l5_result", lambda *_args, **_kwargs: (True, False, {"temp"})
+    )
+
+    after_gap = [
+        detector.process_packet(
+            packet("sim-00", seconds=seconds),
+            now=START + timedelta(seconds=seconds + 1),
+        )
+        for seconds in (0, 20, 25, 30)
+    ]
+    assert all(not result["is_fault"] for result in after_gap[:3])
+    assert after_gap[3]["is_fault"] is True
 
     detector.reset_detector_state()
-    prime_baseline("sim-00")
-    detector._spatial_history["sim-01"] = {
-        "timestamp": START,
-        "lat": 40.5897,
-        "lon": 49.6736,
-        "residuals": {"gas_ratio": 0.0, "noise_idx": 0.0, "temp": 0.0, "rh": 0.0},
-    }
-    result = detector.process_packet(
-        packet("sim-00", seconds=5, temp=24.0, rh=80.0),
-        now=START + timedelta(seconds=6),
+    l5_candidates = iter((True, False, True, True, True))
+
+    def l5_with_non_candidates(*_args, **_kwargs):
+        active = next(l5_candidates)
+        return active, False, {"temp"} if active else set()
+
+    monkeypatch.setattr(
+        detector,
+        "_l5_result",
+        l5_with_non_candidates,
+    )
+    after_non_candidate = [
+        detector.process_packet(
+            packet("sim-00", seconds=seconds),
+            now=START + timedelta(seconds=seconds + 1),
+        )
+        for seconds in (0, 5, 10, 15, 20)
+    ]
+    assert all(not result["is_fault"] for result in after_non_candidate[:4])
+    assert after_non_candidate[4]["is_fault"] is True
+
+
+def test_general_requires_l4_or_two_distinct_logical_channels():
+    base = (
+        packet("sim-00"),
+        START,
+        set(),
+        set(),
+        {"gas_ratio": False, "noise_idx": False, "noise_peak": False, "temp": False},
+        {"gas_ratio": False, "noise_idx": False, "temp": False},
+        False,
     )
 
-    assert result["is_fault"] is False
-    assert result["event_label"] == "General multivariate anomaly"
+    single_channel = detector._classify(*base, l5_channels={"noise_idx"})
+    multi_channel = detector._classify(
+        *base, l5_channels={"noise_idx", "temp"}
+    )
+    l4_only = detector._classify(*base[:6], True)
+
+    assert single_channel == ("Normal", False)
+    assert multi_channel == ("General multivariate anomaly", False)
+    assert l4_only == ("General multivariate anomaly", False)

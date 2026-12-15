@@ -34,7 +34,7 @@ L1_THRESHOLDS = {
 }
 BASELINE_CHANNELS = ("gas_ratio", "noise_idx", "temp")
 L3_CHANNELS = BASELINE_CHANNELS
-SPATIAL_CHANNELS = ("gas_ratio", "noise_idx", "temp", "rh")
+SPATIAL_CHANNELS = BASELINE_CHANNELS
 L4_CHANNELS = ("gas_ratio", "noise_idx", "noise_peak", "temp", "rh")
 L3_WINDOW_SIZE = 300
 L4_MAX_TRAINING_ROWS = 50_000
@@ -51,6 +51,7 @@ _l1_streaks: dict[tuple[str, str], tuple[int, datetime, datetime]] = {}
 _l2_streaks: dict[tuple[str, str], tuple[int, datetime, float, float]] = {}
 _l3_baselines: dict[tuple[str, int, int, bool], dict[str, deque[float]]] = {}
 _l3_streaks: dict[tuple[str, str], tuple[int, datetime]] = {}
+_l5_isolated_streaks: dict[str, tuple[int, datetime]] = {}
 _l4_model: IsolationForest | None = None
 _l4_score_threshold: float | None = None
 _l4_streaks: dict[str, tuple[int, datetime]] = {}
@@ -66,6 +67,7 @@ def reset_detector_state() -> None:
     _l2_streaks.clear()
     _l3_baselines.clear()
     _l3_streaks.clear()
+    _l5_isolated_streaks.clear()
     _l4_streaks.clear()
     _spatial_history.clear()
     global _l4_model, _l4_score_threshold
@@ -204,6 +206,7 @@ def _logical_anomalous_channels(
     l5_channels: set[str],
     l2_channels: dict[str, bool],
     l3_channels: dict[str, bool],
+    l1_channels: set[str] | None = None,
 ) -> set[str]:
     logical_channels = {
         "gas_ratio": "gas_ratio",
@@ -211,7 +214,6 @@ def _logical_anomalous_channels(
         "noise_peak": "noise",
         "noise": "noise",
         "temp": "temp",
-        "rh": "rh",
     }
     anomalous = {
         logical_channels[channel]
@@ -220,6 +222,9 @@ def _logical_anomalous_channels(
     }
     for channel, triggered in (*l2_channels.items(), *l3_channels.items()):
         if triggered and channel in logical_channels:
+            anomalous.add(logical_channels[channel])
+    for channel in l1_channels or ():
+        if channel in logical_channels:
             anomalous.add(logical_channels[channel])
     return anomalous
 
@@ -349,9 +354,8 @@ def _l5_result(
     scales: dict[str, float] = {}
     thresholds = {
         "gas_ratio": 0.10,
-        "noise_idx": 4.0,
-        "temp": 2.0,
-        "rh": 12.0,
+        "noise_idx": 8.0,
+        "temp": 5.0,
     }
     for channel in SPATIAL_CHANNELS:
         value = _finite_number(packet.get(channel))
@@ -673,8 +677,7 @@ def _classify(
     l3_channels: dict[str, bool],
     l4_triggered: bool,
     l2_layers: set[str] | None = None,
-    l5_fault: bool = False,
-    l5_plume: bool = False,
+    l5_channels: set[str] | None = None,
 ) -> tuple[str, bool]:
     if faulty_channels:
         return "Hardware / sensor fault", False
@@ -768,15 +771,10 @@ def _classify(
     ):
         return "Horn / siren / impulsive noise", False
 
-    if (
-        l4_triggered
-        or l1_channels
-        or l2_layers
-        or any(l2_channels.values())
-        or any(l3_channels.values())
-        or l5_fault
-        or l5_plume
-    ):
+    logical_channels = _logical_anomalous_channels(
+        l5_channels or set(), l2_channels, l3_channels, l1_channels
+    )
+    if l4_triggered or len(logical_channels) >= 2:
         return "General multivariate anomaly", False
     return "Normal", False
 
@@ -835,12 +833,34 @@ def process_packet(
         logical_anomalous_channels = _logical_anomalous_channels(
             anomalous_channels, l2_channels, l3_channels
         )
-        isolated_l5_fault = (
-            l5_fault and len(logical_anomalous_channels) <= 1 and not l4_triggered
+        isolated_candidate = (
+            l5_fault
+            and len(logical_anomalous_channels) <= 1
+            and not l4_triggered
         )
-        if isolated_l5_fault:
-            is_fault = True
-            faulty_channels.add("spatial")
+        if isolated_candidate:
+            previous = _l5_isolated_streaks.get(node_id)
+            if (
+                previous is not None
+                and (timestamp - previous[1]).total_seconds() <= 15
+            ):
+                streak = previous[0] + 1
+            else:
+                streak = 1
+            _l5_isolated_streaks[node_id] = (min(streak, 3), timestamp)
+            if streak >= 3:
+                is_fault = True
+                faulty_channels.add("spatial")
+                persisted_l5_channels = anomalous_channels
+            else:
+                l5_fault = False
+                l5_plume = False
+                persisted_l5_channels = set()
+        else:
+            _l5_isolated_streaks.pop(node_id, None)
+            persisted_l5_channels = (
+                anomalous_channels if l5_fault or l5_plume else set()
+            )
         layers = []
         if l0_fault:
             layers.append("L0")
@@ -864,8 +884,7 @@ def process_packet(
             l3_channels,
             l4_triggered,
             l2_layers=l2_layers,
-            l5_fault=l5_fault,
-            l5_plume=l5_plume,
+            l5_channels=persisted_l5_channels,
         )
         if suppressed:
             event_label = "Humidity / thermal drift"

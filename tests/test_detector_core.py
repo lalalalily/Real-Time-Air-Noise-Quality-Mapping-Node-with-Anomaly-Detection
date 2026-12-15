@@ -5,6 +5,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend.detector import process_packet, reset_detector_state
+import backend.detector as detector
 
 
 UTC = timezone.utc
@@ -172,6 +173,95 @@ def test_l2_channel_flags_are_exposed_only_during_replay():
         "gas_ratio", "noise_idx", "noise_peak", "temp"
     }
     assert "l2_channels" not in backfill
+
+
+def test_l1_noise_threshold_ignores_normal_highway_peak():
+    for second, noise in ((0, 82.0), (5, 82.2), (10, 82.1)):
+        result = process(
+            packet(seconds=second, noise_idx=noise, noise_peak=noise + 2.0)
+        )
+    assert "L1" not in result["triggered_layers"]
+
+    for second, noise in ((15, 86.0), (20, 86.2), (25, 86.1)):
+        result = process(
+            packet(seconds=second, noise_idx=noise, noise_peak=noise + 2.0)
+        )
+    assert "L1" in result["triggered_layers"]
+
+
+def test_classifier_prioritizes_traffic_plume_and_preserves_combustion():
+    traffic = process(
+        packet(
+            seconds=0,
+            gas_ratio=0.70,
+            noise_idx=69.0,
+            noise_peak=74.0,
+            edge_alert=True,
+        )
+    )
+    combustion = process(
+        packet(
+            node_id="combustion-node",
+            seconds=0,
+            gas_ratio=0.50,
+            noise_idx=69.0,
+            noise_peak=74.0,
+            edge_alert=True,
+        )
+    )
+
+    assert traffic["event_label"] == "Heavy traffic"
+    assert combustion["event_label"] == "Combustion / chemical fumes"
+
+
+def test_classifier_uses_l2_horn_flags_and_general_layer_fallback():
+    packet_data = packet(seconds=0, gas_ratio=0.80, noise_idx=55.0, noise_peak=79.0)
+    horn = detector._classify(
+        packet_data,
+        START,
+        set(),
+        set(),
+        {"gas_ratio": False, "noise_idx": False, "noise_peak": True, "temp": False},
+        {"gas_ratio": False, "noise_idx": False, "temp": False},
+        False,
+        {"L2"},
+    )
+    fallback = detector._classify(
+        packet_data,
+        START,
+        set(),
+        set(),
+        {"gas_ratio": False, "noise_idx": True, "noise_peak": False, "temp": True},
+        {"gas_ratio": False, "noise_idx": False, "temp": False},
+        False,
+        {"L2"},
+    )
+
+    assert horn == ("Horn / siren / impulsive noise", False)
+    assert fallback == ("General multivariate anomaly", False)
+
+
+def test_classifier_uses_large_gas_drop_to_select_combustion_over_traffic():
+    detector._rolling_windows[("dropping-gas", "gas_ratio")].append(
+        (START - timedelta(seconds=5), 0.90)
+    )
+    combustion = detector._classify(
+        packet(
+            "dropping-gas",
+            gas_ratio=0.70,
+            noise_idx=69.0,
+            noise_peak=74.0,
+        ),
+        START,
+        set(),
+        set(),
+        {"gas_ratio": True, "noise_idx": False, "noise_peak": False, "temp": False},
+        {"gas_ratio": False, "noise_idx": False, "temp": False},
+        False,
+        {"L2"},
+    )
+
+    assert combustion == ("Combustion / chemical fumes", False)
 
 
 def test_simulated_l2_detects_directional_gas_ratio_drop():
