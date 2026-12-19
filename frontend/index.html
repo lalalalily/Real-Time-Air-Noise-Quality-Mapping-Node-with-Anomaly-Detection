@@ -3,214 +3,37 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#f5f7f6">
+    <meta name="theme-color" content="">
     <title>Air &amp; Noise Monitor</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@500;600;700;800&display=swap" rel="stylesheet">
-    <style>
-      :root {
-        color-scheme: light;
-        --ink: #1c2928;
-        --muted: #74817e;
-        --line: #e5eae7;
-        --paper: #fff;
-        --canvas: #f5f7f6;
-        --green: #187b68;
-        --green-dark: #116554;
-        --red: #d94d4d;
-        --shadow: 0 10px 32px rgb(22 43 39 / 10%);
-        font-family: "DM Sans", sans-serif;
-      }
-
-      * { box-sizing: border-box; }
-      body { margin: 0; background: var(--canvas); color: var(--ink); }
-      button, input { font: inherit; }
-      button { color: inherit; }
-      .app-shell { min-height: 100dvh; display: flex; flex-direction: column; }
-      .topbar {
-        position: relative; z-index: 3; display: flex; align-items: center; gap: 24px;
-        min-height: 76px; padding: 12px 24px; background: var(--paper);
-        border-bottom: 1px solid var(--line);
-      }
-      .brand { display: flex; align-items: center; gap: 11px; min-width: 220px; }
-      .brand-mark {
-        display: grid; width: 38px; height: 38px; place-items: center; border-radius: 12px;
-        background: #e7f3ef; color: var(--green);
-      }
-      .brand-mark svg { width: 22px; height: 22px; }
-      .brand-name { font: 800 15px/1.1 Manrope, sans-serif; letter-spacing: -.3px; }
-      .brand-caption { margin-top: 4px; color: var(--muted); font-size: 11px; }
-      .toolbar { flex: 1; display: flex; align-items: center; gap: 12px; min-width: 0; }
-      .control-label {
-        display: block; margin: 0 0 5px 2px; color: var(--muted); font-size: 10px;
-        font-weight: 700; letter-spacing: .07em; text-transform: uppercase;
-      }
-      .segmented, .select-wrap {
-        display: inline-flex; height: 36px; align-items: center; padding: 3px;
-        border: 1px solid var(--line); border-radius: 10px; background: #f8faf9;
-      }
-      .segmented button {
-        border: 0; padding: 7px 12px; border-radius: 7px; background: transparent;
-        color: #64716e; cursor: pointer; font-size: 12px; font-weight: 600; white-space: nowrap;
-      }
-      .segmented button[aria-pressed="true"] { background: white; color: var(--green-dark); box-shadow: 0 1px 5px #1c29281c; }
-      .select-wrap { padding: 0 10px; }
-      select { min-width: 106px; border: 0; outline: 0; background: transparent; color: var(--ink); font-size: 12px; cursor: pointer; }
-      .toolbar-spacer { flex: 1; }
-      .status-pill {
-        display: inline-flex; align-items: center; gap: 7px; padding: 8px 11px;
-        border: 1px solid var(--line); border-radius: 999px; background: #fff;
-        color: #65726f; font-size: 11px; font-weight: 700; white-space: nowrap;
-      }
-      .status-dot { width: 7px; height: 7px; border-radius: 50%; background: #e5a545; }
-      .status-pill.live { color: var(--green-dark); border-color: #cce5dc; background: #f3fbf7; }
-      .status-pill.live .status-dot { background: #27a77e; box-shadow: 0 0 0 3px #27a77e20; }
-      .kpis { display: flex; gap: 8px; }
-      .kpi {
-        min-width: 84px; padding: 7px 10px; border: 1px solid var(--line);
-        border-radius: 10px; background: #fff;
-      }
-      .kpi-label { color: var(--muted); font-size: 9px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
-      .kpi-value { margin-top: 2px; font: 700 15px/1.2 Manrope, sans-serif; }
-      .kpi-value.alert { color: var(--red); }
-      .workspace { position: relative; flex: 1; min-height: 560px; overflow: hidden; }
-      #map { position: absolute; inset: 0; background: #e8eeeb; }
-      .map-topline {
-        position: absolute; z-index: 1; top: 16px; left: 18px; right: 18px;
-        display: flex; align-items: flex-start; justify-content: space-between; pointer-events: none;
-      }
-      .map-chip, .legend, .timeline {
-        pointer-events: auto; border: 1px solid #e8eeeb; background: rgb(255 255 255 / 96%);
-        box-shadow: var(--shadow);
-      }
-      .map-chip { padding: 10px 13px; border-radius: 12px; }
-      .map-heading { font: 700 12px Manrope, sans-serif; }
-      .map-subheading { margin-top: 3px; color: var(--muted); font-size: 10px; }
-      .legend { width: 206px; padding: 13px 14px; border-radius: 13px; }
-      .legend-head { display: flex; justify-content: space-between; font-size: 11px; font-weight: 700; }
-      .legend-unit { color: var(--muted); font-size: 10px; font-weight: 500; }
-      .legend-gradient { height: 7px; margin: 12px 0 6px; border-radius: 99px; background: linear-gradient(90deg, #47aa85, #c8c95b, #eea34d, #d9514c); }
-      .legend-ticks { display: flex; justify-content: space-between; color: var(--muted); font-size: 9px; }
-      .legend-note { margin-top: 9px; color: var(--muted); font-size: 9px; }
-      .timeline {
-        position: absolute; z-index: 1; right: 20px; bottom: 18px; left: 20px;
-        display: flex; align-items: center; gap: 12px; max-width: 900px; margin: auto;
-        padding: 10px 14px; border-radius: 14px;
-      }
-      .timeline-button {
-        flex: 0 0 auto; display: grid; width: 32px; height: 32px; place-items: center;
-        border: 0; border-radius: 9px; background: var(--green); color: #fff; cursor: pointer;
-      }
-      .timeline-button svg { width: 14px; height: 14px; }
-      .timeline-main { flex: 1; min-width: 0; }
-      .timeline-labels { display: flex; justify-content: space-between; color: var(--muted); font-size: 9px; }
-      .timeline-current { color: var(--ink); font-size: 10px; font-weight: 700; }
-      .timeline-title { margin-bottom: 4px; color: var(--green-dark); font-size: 10px; font-weight: 700; }
-      .timeline-live-button {
-        flex: 0 0 auto; padding: 8px 10px; border: 1px solid #cce5dc; border-radius: 9px;
-        background: #f3fbf7; color: var(--green-dark); cursor: pointer; font-size: 10px;
-        font-weight: 700; white-space: nowrap;
-      }
-      .timeline-live-button:hover { background: #e7f3ef; }
-      .timeline-live-button[hidden] { display: none; }
-      #history-slider { width: 100%; height: 4px; margin: 7px 0 3px; accent-color: var(--green); cursor: pointer; }
-      .log-drawer {
-        position: absolute; z-index: 2; top: 0; right: 0; bottom: 0; display: flex;
-        width: min(358px, 90vw); flex-direction: column; background: #fff;
-        border-left: 1px solid var(--line); box-shadow: -8px 0 28px rgb(22 43 39 / 8%);
-        transition: transform .24s ease;
-      }
-      .log-drawer.collapsed { transform: translateX(100%); }
-      .drawer-toggle {
-        position: absolute; top: 18px; left: -42px; display: grid; width: 42px; height: 42px;
-        place-items: center; border: 1px solid var(--line); border-right: 0;
-        border-radius: 11px 0 0 11px; background: #fff; box-shadow: -5px 5px 15px #172e2810;
-        cursor: pointer;
-      }
-      .drawer-toggle svg { width: 17px; height: 17px; }
-      .drawer-head { display: flex; justify-content: space-between; align-items: flex-start; padding: 22px 18px 16px; border-bottom: 1px solid var(--line); }
-      .drawer-title { font: 700 15px Manrope, sans-serif; }
-      .drawer-subtitle { margin-top: 4px; color: var(--muted); font-size: 10px; }
-      .event-count { min-width: 24px; padding: 4px 7px; border-radius: 99px; background: #fff1ef; color: #c85048; text-align: center; font-size: 10px; font-weight: 700; }
-      .log-list { flex: 1; overflow: auto; padding: 7px 14px 18px; }
-      .log-item {
-        position: relative; display: flex; gap: 11px; padding: 13px 4px 13px 2px;
-        border-bottom: 1px solid #eef1ef; cursor: pointer;
-      }
-      .log-item:hover .event-title { color: var(--green-dark); }
-      .event-mark { flex: 0 0 auto; width: 8px; height: 8px; margin-top: 5px; border-radius: 50%; background: #dc6359; box-shadow: 0 0 0 4px #dc635918; }
-      .event-mark.fault { background: #c47b36; box-shadow: 0 0 0 4px #c47b3618; }
-      .event-copy { min-width: 0; flex: 1; }
-      .event-meta { display: flex; align-items: center; justify-content: space-between; gap: 7px; color: var(--muted); font-size: 9px; }
-      .event-title { overflow: hidden; margin-top: 4px; font-size: 11px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
-      .event-node { margin-top: 3px; color: var(--muted); font-size: 10px; }
-      .empty-log { padding: 30px 12px; color: var(--muted); text-align: center; font-size: 11px; line-height: 1.6; }
-      .marker {
-        position: relative; display: grid; width: 34px; height: 34px; place-items: center;
-        border: 2px solid #fff; border-radius: 50%; background: var(--green);
-        box-shadow: 0 3px 12px #11231f4d; color: #fff; font: 700 10px Manrope, sans-serif;
-      }
-      .marker.simulated { background: #527b9e; border-radius: 9px; transform: rotate(45deg); }
-      .marker.simulated span { transform: rotate(-45deg); }
-      .marker.anomaly::before {
-        position: absolute; z-index: -1; inset: -7px; border: 2px solid #e04b4b;
-        border-radius: inherit; content: ""; animation: pulse 1.5s ease-out infinite;
-      }
-      .marker.anomaly.simulated::before { border-radius: 10px; }
-      @keyframes pulse { 0% { opacity: .8; transform: scale(.75); } 100% { opacity: 0; transform: scale(1.55); } }
-      .info-card { min-width: 210px; padding: 3px 2px; font-family: "DM Sans", sans-serif; }
-      .info-card-title { margin-bottom: 8px; color: #1c2928; font: 700 13px Manrope, sans-serif; }
-      .info-card-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px 12px; }
-      .info-cell small { display: block; color: #74817e; font-size: 9px; }
-      .info-cell strong { display: block; margin-top: 2px; color: #263432; font-size: 11px; }
-      .error-banner {
-        position: absolute; z-index: 5; top: 82px; left: 50%; max-width: min(520px, 90vw);
-        padding: 10px 14px; transform: translateX(-50%); border: 1px solid #f2c9c4;
-        border-radius: 10px; background: #fff7f5; color: #9e3b34; box-shadow: var(--shadow);
-        font-size: 11px;
-      }
-      .error-banner[hidden] { display: none; }
-      @media (max-width: 1050px) {
-        .topbar { gap: 14px; padding: 10px 16px; }
-        .brand { min-width: 180px; }
-        .kpi { min-width: 72px; padding: 7px 8px; }
-      }
-      @media (max-width: 760px) {
-        .topbar { align-items: flex-start; flex-wrap: wrap; gap: 10px 12px; padding: 11px 12px; }
-        .brand { min-width: 0; flex: 1; }
-        .status-pill { padding: 7px 9px; }
-        .toolbar { flex: 0 0 100%; order: 2; gap: 8px; }
-        .toolbar-spacer { display: none; }
-        .kpis { margin-left: auto; }
-        .kpi { min-width: 65px; padding: 6px 7px; }
-        .kpi-label { font-size: 8px; }
-        .kpi-value { font-size: 13px; }
-        .workspace { min-height: calc(100dvh - 134px); }
-        .map-topline { top: 10px; left: 10px; right: 10px; }
-        .map-chip { padding: 8px 10px; }
-        .map-heading { font-size: 11px; }
-        .legend { width: 152px; padding: 10px; }
-        .legend-note { display: none; }
-        .timeline { right: 10px; bottom: 12px; left: 10px; gap: 8px; padding: 9px 10px; }
-        .timeline-live-button { padding: 8px; font-size: 9px; }
-        .timeline-current { font-size: 9px; }
-        .log-drawer { top: auto; width: min(100%, 420px); height: min(54dvh, 430px); border-top: 1px solid var(--line); border-left: 0; border-radius: 16px 16px 0 0; }
-        .log-drawer.collapsed { transform: translateY(100%); }
-        .drawer-toggle { top: -40px; left: auto; right: 14px; width: 40px; height: 40px; border: 1px solid var(--line); border-radius: 12px 12px 0 0; box-shadow: 0 -4px 12px #172e2810; }
-        .drawer-head { padding: 16px 16px 12px; }
-        .log-list { padding: 4px 14px 14px; }
-      }
-      @media (max-width: 390px) {
-        .brand-caption { display: none; }
-        .segmented button { padding: 7px 9px; }
-        select { min-width: 91px; }
-        .kpi:nth-child(2) { display: none; }
-      }
-      @media (prefers-reduced-motion: reduce) {
-        *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; transition-duration: .01ms !important; }
-      }
-    </style>
+    <link rel="preconnect" href="https://maps.googleapis.com">
+    <link rel="dns-prefetch" href="//maps.googleapis.com">
+    <link rel="preconnect" href="https://maps.gstatic.com" crossorigin>
+    <link rel="dns-prefetch" href="//maps.gstatic.com">
+    <script>
+      window.__anmConfigPromise = fetch("/api/config").then((response) => {
+        if (!response.ok) throw new Error(`Configuration request failed (HTTP ${response.status}).`);
+        return response.json();
+      });
+      window.__anmConfigPromise.catch((error) => {
+        window.__anmConfigError = error;
+      });
+    </script>
+    <link rel="stylesheet" href="/styles.css?v=20261219.9">
+    <script>
+      (() => {
+        const stored = localStorage.getItem("anm-theme");
+        const mode = ["system", "light", "dark"].includes(stored) ? stored : "system";
+        const resolved = mode === "system"
+          ? (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")
+          : mode;
+        const root = document.documentElement;
+        root.dataset.theme = resolved;
+        root.dataset.themeMode = mode;
+        window.__anmThemeMode = mode;
+        document.querySelector('meta[name="theme-color"]').content =
+          getComputedStyle(root).getPropertyValue("--bg").trim();
+      })();
+    </script>
   </head>
   <body>
     <main class="app-shell">
@@ -218,20 +41,24 @@
         <div class="brand">
           <div class="brand-mark" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M4 13h3l2-7 4 12 2-7h5"></path><path d="M4 19h16"></path>
+              <path d="M4 13h3l2-7 4 12 2-7h5"></path>
+              <path d="M4 19h16"></path>
             </svg>
           </div>
-          <div><div class="brand-name">Air &amp; Noise Monitor</div><div class="brand-caption">Baku environmental network</div></div>
+          <div>
+            <div class="brand-name">Air &amp; Noise Monitor</div>
+            <div class="brand-caption">Baku environmental network</div>
+          </div>
         </div>
         <div class="toolbar">
-          <div>
+          <div class="control-group">
             <span class="control-label">Layer</span>
             <div class="segmented" role="group" aria-label="Map layer">
               <button type="button" data-layer="gas_ratio" aria-pressed="true">Air</button>
               <button type="button" data-layer="noise_idx" aria-pressed="false">Noise</button>
             </div>
           </div>
-          <div>
+          <div class="control-group">
             <label class="control-label" for="node-filter">Nodes</label>
             <div class="select-wrap">
               <select id="node-filter" aria-label="Filter nodes">
@@ -241,53 +68,73 @@
               </select>
             </div>
           </div>
-          <div class="toolbar-spacer"></div>
-          <div class="kpis" aria-label="Network summary">
-            <div class="kpi"><div class="kpi-label">Nodes</div><div class="kpi-value" id="kpi-nodes">—</div></div>
-            <div class="kpi"><div class="kpi-label">Air avg</div><div class="kpi-value" id="kpi-air">—</div></div>
-            <div class="kpi"><div class="kpi-label">Noise avg</div><div class="kpi-value" id="kpi-noise">—</div></div>
-            <div class="kpi"><div class="kpi-label">Events</div><div class="kpi-value alert" id="kpi-events">—</div></div>
-          </div>
         </div>
-        <div class="status-pill" id="connection-status" role="status" aria-live="polite">
-          <span class="status-dot"></span><span id="connection-label">Reconnecting</span>
+        <div class="kpis" aria-label="Network summary">
+          <div class="kpi"><div class="kpi-label">Nodes</div><div class="kpi-value" id="kpi-nodes">—</div></div>
+          <div class="kpi"><div class="kpi-label">Air avg</div><div class="kpi-value" id="kpi-air">—</div></div>
+          <div class="kpi"><div class="kpi-label">Noise avg</div><div class="kpi-value" id="kpi-noise">—</div></div>
+        </div>
+        <div class="header-actions">
+          <button class="header-button events-button" id="events-toggle" type="button" aria-controls="log-drawer" aria-expanded="false">
+            Events <span class="event-count" id="header-event-count">0</span>
+          </button>
+          <button class="header-button theme-button" id="theme-toggle" type="button" aria-label="Theme: System" title="Theme: System">
+            <span aria-hidden="true">◐</span><span id="theme-label">System</span>
+          </button>
+          <div class="status-pill connecting" id="connection-status" role="status" aria-live="polite">
+            <span class="status-dot"></span><span class="status-copy" id="connection-label">Connecting</span>
+          </div>
         </div>
       </header>
       <section class="workspace" aria-label="Live environmental sensor map">
-        <div id="map" role="application" aria-label="Google map showing environmental monitoring nodes"></div>
-        <div class="map-topline">
-          <div class="map-chip"><div class="map-heading">Live monitoring</div><div class="map-subheading" id="map-subheading">Waiting for node data</div></div>
-          <div class="legend" aria-label="Map color scale">
-            <div class="legend-head"><span id="legend-title">Air quality ratio</span><span class="legend-unit" id="legend-unit">ratio</span></div>
-            <div class="legend-gradient"></div>
-            <div class="legend-ticks" id="legend-ticks"><span>Clean</span><span>Elevated</span><span>Low</span></div>
-            <div class="legend-note">Estimated between nodes · 75 m cells</div>
+        <div class="map-pane">
+          <div id="map" role="application" aria-label="Google map showing environmental monitoring nodes"></div>
+          <div class="map-loading" id="map-loading" role="status" aria-live="polite">
+            <span class="map-loading-label">Loading map...</span>
           </div>
-        </div>
-        <div class="timeline" aria-label="24 hour history replay">
-          <button class="timeline-button" id="playback-toggle" type="button" aria-label="Play history">
-            <svg id="play-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M4 2.5v11l9-5.5z"></path></svg>
-          </button>
-          <div class="timeline-main">
-            <div class="timeline-title">24-hour Replay</div>
-            <div class="timeline-labels"><span>24 hours ago</span><span class="timeline-current" id="timeline-current">Loading history…</span><span>Now</span></div>
-            <input id="history-slider" type="range" min="0" max="1440" step="any" value="1440" aria-label="Browse last 24 hours">
+          <section class="legend" id="map-legend" aria-label="Map color scale">
+            <button class="legend-toggle" id="legend-toggle" type="button" aria-expanded="true">
+              <span class="legend-title" id="legend-title">Air quality (gas ratio)</span>
+              <span class="legend-chevron" aria-hidden="true">⌄</span>
+            </button>
+            <div class="legend-content" id="legend-content">
+              <div class="legend-gradient" aria-hidden="true"></div>
+              <div class="legend-ticks" id="legend-ticks">
+                <span id="legend-low">Lower = worse</span>
+                <span id="legend-high">Higher = better</span>
+              </div>
+            </div>
+          </section>
+          <div class="timeline" aria-label="24 hour history replay">
+            <button class="timeline-button" id="playback-toggle" type="button" aria-label="Play history">
+              <svg id="play-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M4 2.5v11l9-5.5z"></path></svg>
+            </button>
+            <div class="timeline-main">
+              <div class="timeline-title">24-hour Replay</div>
+              <div class="timeline-labels">
+                <span>24 hours ago</span>
+                <span class="timeline-current" id="timeline-current">Loading history…</span>
+                <span>Now</span>
+              </div>
+              <input id="history-slider" type="range" min="0" max="1440" step="any" value="1440" aria-label="Browse last 24 hours">
+            </div>
+            <button class="timeline-live-button" id="return-live" type="button" hidden>Return to Live</button>
           </div>
-          <button class="timeline-live-button" id="return-live" type="button" hidden>Return to Live</button>
+          <div id="error-banner" class="error-banner" role="alert" hidden></div>
         </div>
-        <div id="error-banner" class="error-banner" role="alert" hidden></div>
-        <aside class="log-drawer" id="log-drawer" aria-label="Event and fault log">
-          <button class="drawer-toggle" id="drawer-toggle" type="button" aria-label="Collapse event log" aria-expanded="true">
-            <svg id="drawer-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 8 4 4 4-4"></path></svg>
-          </button>
+        <aside class="log-drawer" id="log-drawer" aria-label="Event and fault log" aria-hidden="true" inert>
           <div class="drawer-head">
-            <div><div class="drawer-title">Event &amp; fault log</div><div class="drawer-subtitle">Recent alerts · Baku local time</div></div>
+            <div class="drawer-copy">
+              <div class="drawer-title">Event &amp; fault log</div>
+              <div class="drawer-subtitle">Recent alerts · Baku local time</div>
+            </div>
             <span class="event-count" id="event-count">0</span>
+            <button class="panel-close" id="events-close" type="button" aria-label="Close event log">×</button>
           </div>
           <div class="log-list" id="log-list"><div class="empty-log">Connecting to the monitoring network…</div></div>
         </aside>
       </section>
     </main>
-    <script src="/app.js" defer></script>
+    <script src="/app.js?v=20261219.10" defer></script>
   </body>
 </html>

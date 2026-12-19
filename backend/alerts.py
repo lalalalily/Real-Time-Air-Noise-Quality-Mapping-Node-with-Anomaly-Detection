@@ -240,8 +240,12 @@ async def sync_subscribers(
             )
             response.raise_for_status()
             body = response.json()
-    except httpx.HTTPError:
-        logger.exception("Telegram subscriber synchronization failed")
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "Telegram subscriber synchronization failed (%s): %s",
+            type(exc).__name__,
+            exc,
+        )
         return
     except ValueError:
         logger.exception("Telegram returned invalid JSON during subscriber sync")
@@ -302,8 +306,13 @@ async def _process_update(
                         if exc.response.status_code == 403:
                             registry.remove(chat_id)
                         logger.warning("Telegram subscription reply failed for chat %s: %s", chat_id, exc)
-                    except httpx.HTTPError:
-                        logger.exception("Telegram subscription reply failed for chat %s", chat_id)
+                    except httpx.HTTPError as exc:
+                        logger.warning(
+                            "Telegram subscription reply failed for chat %s (%s): %s",
+                            chat_id,
+                            type(exc).__name__,
+                            exc,
+                        )
 
     membership = update.get("my_chat_member")
     if isinstance(membership, dict):

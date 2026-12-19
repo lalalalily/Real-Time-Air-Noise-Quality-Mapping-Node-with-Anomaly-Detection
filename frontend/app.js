@@ -1,12 +1,65 @@
 "use strict";
 
+performance.mark("anm:script-start");
+
+const STALE_AFTER_MS = 15000;
+const OFFLINE_AFTER_MS = 60000;
+const MAP_REVEAL_TIMEOUT_MS = 8000;
+const COLOR_STOPS = Object.freeze({
+  gas_ratio: Object.freeze([
+    Object.freeze({ at: 0, color: "#d9514c" }),
+    Object.freeze({ at: 0.3, color: "#ec9a48" }),
+    Object.freeze({ at: 0.62, color: "#d2c75b" }),
+    Object.freeze({ at: 0.83, color: "#4cae89" }),
+    Object.freeze({ at: 1, color: "#4cae89" }),
+  ]),
+  noise_idx: Object.freeze([
+    Object.freeze({ at: 0, color: "#4cae89" }),
+    Object.freeze({ at: 0.35, color: "#d2c75b" }),
+    Object.freeze({ at: 0.65, color: "#ec9a48" }),
+    Object.freeze({ at: 0.82, color: "#d9514c" }),
+    Object.freeze({ at: 1, color: "#d9514c" }),
+  ]),
+});
+
+function markStartup(name) {
+  const markName = `anm:${name}`;
+  if (performance.getEntriesByName(markName, "mark").length) return;
+  performance.mark(markName);
+  if (name !== "script-start") {
+    performance.measure(`anm:startup:${name}`, "anm:script-start", markName);
+  }
+}
+
 const state = {
   map: null,
+  Map: null,
   InfoWindow: null,
   AdvancedMarkerElement: null,
+  mapId: undefined,
   readings: [],
   events: [],
   markers: new Map(),
+  markerListeners: new Map(),
+  markerAnimations: new Map(),
+  markerTargets: new Map(),
+  mapListeners: [],
+  latestLiveReadings: new Map(),
+  locationSources: new Map(),
+  initialBoundsFitted: false,
+  initialBoundsFitScheduled: false,
+  initialBoundsFrames: new Set(),
+  mapInitialPaintPending: false,
+  mapBaseReady: false,
+  mapRevealRequested: false,
+  mapRevealTimedOut: false,
+  mapTilesLoaded: false,
+  heatmapReady: false,
+  mapReadyTimer: null,
+  firstMapIdle: false,
+  mapInteractionActive: false,
+  surfaceRenderFrame: null,
+  activePopup: null,
   trails: [],
   historyStart: null,
   historyEnd: null,
@@ -15,8 +68,16 @@ const state = {
   filter: "all",
   playbackTimer: null,
   ws: null,
+  wsConnectedAt: null,
+  lastMessageAt: null,
+  connectionLost: false,
   reconnectTimer: null,
   refreshTimer: null,
+  statusTimer: null,
+  themeMode: window.__anmThemeMode || "system",
+  resolvedTheme: document.documentElement.dataset.theme || "light",
+  legendExpanded: true,
+  eventsOpen: false,
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -46,14 +107,193 @@ function showError(message) {
   banner.hidden = false;
 }
 
+function updateThemeChrome() {
+  const label = state.themeMode[0].toUpperCase() + state.themeMode.slice(1);
+  const button = $("#theme-toggle");
+  button.setAttribute("aria-label", `Theme: ${label}`);
+  button.title = `Theme: ${label}`;
+  $("#theme-label").textContent = label;
+  document.querySelector('meta[name="theme-color"]').content =
+    getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
+}
+
+function mapColorScheme() {
+  const schemes = google.maps.ColorScheme;
+  if (state.themeMode === "system") return schemes.FOLLOW_SYSTEM;
+  return state.resolvedTheme === "dark" ? schemes.DARK : schemes.LIGHT;
+}
+
+function createMap(center = { lat: 40.3765, lng: 49.8355 }, zoom = 15) {
+  return new state.Map($("#map"), {
+    center,
+    zoom,
+    mapId: state.mapId,
+    colorScheme: mapColorScheme(),
+    mapTypeControl: false,
+    streetViewControl: false,
+    fullscreenControl: false,
+    clickableIcons: false,
+    gestureHandling: "greedy",
+  });
+}
+
+function teardownMap() {
+  for (const nodeId of state.markerAnimations.keys()) cancelMarkerAnimation(nodeId);
+  if (state.surfaceRenderFrame !== null) {
+    window.cancelAnimationFrame(state.surfaceRenderFrame);
+    state.surfaceRenderFrame = null;
+  }
+  if (state.infoWindow) state.infoWindow.close();
+  for (const listener of state.mapListeners) google.maps.event.removeListener(listener);
+  state.mapListeners = [];
+  for (const nodeId of state.markerListeners.keys()) removeMarkerListener(nodeId);
+  for (const marker of state.markers.values()) marker.map = null;
+  state.markers.clear();
+  state.markerTargets.clear();
+  removeTrails();
+  if (state.map) {
+    state.map.data.forEach((feature) => state.map.data.remove(feature));
+    google.maps.event.clearInstanceListeners(state.map);
+  }
+  state.infoWindow = null;
+  state.map = null;
+}
+
+function rebuildMap() {
+  if (!state.map || !state.Map) return;
+  const previousMap = state.map;
+  const center = previousMap.getCenter();
+  const zoom = previousMap.getZoom();
+  const popup = state.activePopup;
+  for (const frame of state.initialBoundsFrames) window.cancelAnimationFrame(frame);
+  state.initialBoundsFrames.clear();
+  state.initialBoundsFitScheduled = false;
+  state.initialBoundsFitted = true;
+  teardownMap();
+  state.firstMapIdle = false;
+  state.mapInteractionActive = true;
+  state.mapTilesLoaded = false;
+  state.heatmapReady = false;
+  state.map = createMap(center, zoom);
+  attachMapLifecycleListeners(state.map);
+  state.mapInitialPaintPending = false;
+  state.infoWindow = createInfoWindow();
+  renderMapData();
+  if (popup) {
+    const reading = popup.source === "event"
+      ? popup.reading
+      : currentReadings().find((item) => item.node_id === popup.nodeId) || popup.reading;
+    openInfoWindow(reading, undefined, popup.source);
+  }
+}
+
+function applyTheme(mode) {
+  const previousTheme = state.resolvedTheme;
+  state.themeMode = mode;
+  const resolved = mode === "system"
+    ? (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")
+    : mode;
+  state.resolvedTheme = resolved;
+  document.documentElement.dataset.themeMode = mode;
+  document.documentElement.dataset.theme = resolved;
+  localStorage.setItem("anm-theme", mode);
+  updateThemeChrome();
+  if (state.map && previousTheme !== resolved) rebuildMap();
+}
+
+function revealMapContent() {
+  if (state.mapBaseReady) return;
+  if (!state.mapRevealRequested) return;
+  if (!state.mapRevealTimedOut && (!state.mapTilesLoaded || !state.heatmapReady)) return;
+  state.mapBaseReady = true;
+  if (state.mapReadyTimer !== null) {
+    window.clearTimeout(state.mapReadyTimer);
+    state.mapReadyTimer = null;
+  }
+  $(".workspace").classList.add("map-ready");
+  const loading = $("#map-loading");
+  loading.classList.add("is-dismissed");
+  window.setTimeout(() => {
+    loading.hidden = true;
+  }, 220);
+  markStartup("map-content-revealed");
+}
+
+function requestMapContentReveal() {
+  if (state.mapBaseReady) return;
+  state.mapRevealRequested = true;
+  if (state.map) renderMapData();
+  revealMapContent();
+}
+
+function attachMapLifecycleListeners(map) {
+  state.mapListeners.push(map.addListener("tilesloaded", () => {
+    markStartup("first-tilesloaded");
+    state.mapTilesLoaded = true;
+    requestMapContentReveal();
+  }));
+  state.mapListeners.push(map.addListener("idle", () => {
+    if (!state.firstMapIdle) markStartup("first-tiles-idle");
+    state.firstMapIdle = true;
+    if (state.initialBoundsFitScheduled) {
+      state.mapInteractionActive = true;
+      return;
+    }
+    state.mapInteractionActive = false;
+    scheduleSurfaceUpdate();
+    revealMapContent();
+  }));
+  state.mapListeners.push(map.addListener("dragstart", () => {
+    state.mapInteractionActive = true;
+  }));
+  state.mapListeners.push(map.addListener("zoom_changed", () => {
+    state.mapInteractionActive = true;
+  }));
+}
+
+function startMapRevealDeadline() {
+  state.mapReadyTimer = window.setTimeout(() => {
+    markStartup("map-reveal-timeout");
+    state.mapRevealTimedOut = true;
+    requestMapContentReveal();
+  }, MAP_REVEAL_TIMEOUT_MS);
+}
+
 function hideError() {
   $("#error-banner").hidden = true;
 }
 
-function setConnectionStatus(live) {
+function setConnectionStatus(disconnected = false) {
+  if (disconnected) state.connectionLost = true;
   const pill = $("#connection-status");
-  pill.classList.toggle("live", live);
-  $("#connection-label").textContent = live ? "Live" : "Reconnecting";
+  const connected = state.ws && state.ws.readyState === WebSocket.OPEN;
+  pill.classList.remove("live", "idle", "disconnected", "connecting");
+  if (connected) {
+    state.connectionLost = false;
+    const age = state.lastMessageAt === null ? null : Date.now() - state.lastMessageAt;
+    if (age !== null && age <= STALE_AFTER_MS) {
+      pill.classList.add("live");
+      $("#connection-label").textContent = `Live · Updated ${Math.floor(age / 1000)}s ago`;
+    } else {
+      pill.classList.add("idle");
+      $("#connection-label").textContent = age === null
+        ? "Idle · waiting"
+        : `Idle · ${Math.floor(age / 1000)}s ago`;
+    }
+    pill.title = age !== null && age > OFFLINE_AFTER_MS
+      ? "The WebSocket is connected; telemetry has not arrived recently."
+      : "";
+    return;
+  }
+  if (state.connectionLost || (state.ws && state.ws.readyState === WebSocket.CLOSED)) {
+    pill.classList.add("disconnected");
+    $("#connection-label").textContent = "Disconnected";
+    pill.title = "The telemetry WebSocket is disconnected.";
+  } else {
+    pill.classList.add("connecting");
+    $("#connection-label").textContent = "Connecting";
+    pill.title = "Connecting to the telemetry WebSocket.";
+  }
 }
 
 async function loadGoogleMaps(apiKey) {
@@ -61,19 +301,38 @@ async function loadGoogleMaps(apiKey) {
     throw new Error("Google Maps API key is missing. Set GOOGLE_MAPS_API_KEY in .env.");
   }
   const script = document.createElement("script");
-  const params = new URLSearchParams({ key: apiKey, v: "weekly" });
+  const callbackName = "__anmGoogleMapsLoaded";
+  const params = new URLSearchParams({
+    key: apiKey,
+    v: "weekly",
+    loading: "async",
+    callback: callbackName,
+  });
   script.src = `https://maps.googleapis.com/maps/api/js?${params.toString()}`;
   script.async = true;
+  let loadTimeout;
   const loaded = new Promise((resolve, reject) => {
-    script.addEventListener("load", resolve, { once: true });
-    script.addEventListener("error", () => reject(new Error("Google Maps could not be loaded.")), { once: true });
+    const fail = () => {
+      window.clearTimeout(loadTimeout);
+      delete window[callbackName];
+      reject(new Error("Google Maps could not be loaded."));
+    };
+    window[callbackName] = () => {
+      window.clearTimeout(loadTimeout);
+      delete window[callbackName];
+      resolve();
+    };
+    script.addEventListener("error", fail, { once: true });
+    loadTimeout = window.setTimeout(fail, 15000);
   });
   document.head.append(script);
   await loaded;
+  markStartup("maps-script-loaded");
   const [{ Map, InfoWindow }, { AdvancedMarkerElement }] = await Promise.all([
     google.maps.importLibrary("maps"),
     google.maps.importLibrary("marker"),
   ]);
+  markStartup("maps-api-loaded");
   return { Map, InfoWindow, AdvancedMarkerElement };
 }
 
@@ -113,11 +372,13 @@ function anomalyOf(reading) {
 
 function displayLayer() {
   const noise = state.layer === "noise_idx";
-  $("#legend-title").textContent = noise ? "Noise level" : "Air quality ratio";
-  $("#legend-unit").textContent = noise ? "dB index" : "ratio";
-  $("#legend-ticks").innerHTML = noise
-    ? "<span>Quiet</span><span>Elevated</span><span>Loud</span>"
-    : "<span>Low</span><span>Typical</span><span>High</span>";
+  const stops = COLOR_STOPS[state.layer];
+  $("#legend-title").textContent = noise ? "Noise level (dB)" : "Air quality (gas ratio)";
+  $("#legend-low").textContent = noise ? "Lower = quieter" : "Lower = worse";
+  $("#legend-high").textContent = noise ? "Higher = worse" : "Higher = better";
+  $(".legend-gradient").style.background = `linear-gradient(90deg, ${stops
+    .map((stop) => `${stop.color} ${stop.at * 100}%`)
+    .join(", ")})`;
   $("#kpi-air").textContent = formatValue(numericAverage(currentReadings(), "gas_ratio"), 2);
   $("#kpi-noise").textContent = formatValue(numericAverage(currentReadings(), "noise_idx"));
 }
@@ -162,12 +423,140 @@ function infoContent(reading) {
   return card;
 }
 
-function updateMarkers(readings) {
+function hasMapPosition(reading) {
+  if (
+    reading.lat === null || reading.lat === undefined || reading.lat === ""
+    || reading.lon === null || reading.lon === undefined || reading.lon === ""
+  ) return false;
+  const lat = Number(reading.lat);
+  const lng = Number(reading.lon);
+  const coordinatesValid = Number.isFinite(lat) && Number.isFinite(lng)
+    && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+  const positionValid = reading.fix !== false && reading.fix !== 0;
+  return coordinatesValid && (
+    positionValid || reading.location_source === "configured_fallback"
+  );
+}
+
+function coordinateDistanceMeters(first, second) {
+  const radius = 6371000;
+  const firstLat = first.lat * Math.PI / 180;
+  const secondLat = second.lat * Math.PI / 180;
+  const deltaLat = (second.lat - first.lat) * Math.PI / 180;
+  const deltaLng = (second.lng - first.lng) * Math.PI / 180;
+  const haversine = Math.sin(deltaLat / 2) ** 2
+    + Math.cos(firstLat) * Math.cos(secondLat) * Math.sin(deltaLng / 2) ** 2;
+  return 2 * radius * Math.asin(Math.sqrt(haversine));
+}
+
+function markerPosition(marker) {
+  const position = marker.position;
+  if (!position) return null;
+  const lat = typeof position.lat === "function" ? position.lat() : position.lat;
+  const lng = typeof position.lng === "function" ? position.lng() : position.lng;
+  return Number.isFinite(Number(lat)) && Number.isFinite(Number(lng))
+    ? { lat: Number(lat), lng: Number(lng) }
+    : null;
+}
+
+function cancelMarkerAnimation(nodeId) {
+  const animation = state.markerAnimations.get(nodeId);
+  if (animation) {
+    window.cancelAnimationFrame(animation.frame);
+    state.markerAnimations.delete(nodeId);
+  }
+}
+
+function animateMarker(marker, nodeId, target) {
+  cancelMarkerAnimation(nodeId);
+  const start = markerPosition(marker);
+  if (!start || coordinateDistanceMeters(start, target) > 50) {
+    marker.position = target;
+    return;
+  }
+  const startedAt = performance.now();
+  const animation = { frame: null };
+  state.markerAnimations.set(nodeId, animation);
+  const draw = (timestamp) => {
+    if (state.markerAnimations.get(nodeId) !== animation) return;
+    const progress = Math.min(1, (timestamp - startedAt) / 4800);
+    marker.position = {
+      lat: start.lat + (target.lat - start.lat) * progress,
+      lng: start.lng + (target.lng - start.lng) * progress,
+    };
+    if (progress === 1) {
+      state.markerAnimations.delete(nodeId);
+    } else {
+      animation.frame = window.requestAnimationFrame(draw);
+    }
+  };
+  animation.frame = window.requestAnimationFrame(draw);
+}
+
+function fitInitialMapBounds(readings) {
+  if (!state.map || state.initialBoundsFitted || state.initialBoundsFitScheduled) return;
+  const points = readings.filter(hasMapPosition);
+  if (!points.length) return;
+  const bounds = new google.maps.LatLngBounds();
+  for (const reading of points) {
+    bounds.extend({ lat: Number(reading.lat), lng: Number(reading.lon) });
+  }
+  state.initialBoundsFitScheduled = true;
+  state.mapInteractionActive = true;
+  let firstFrame = null;
+  firstFrame = window.requestAnimationFrame(() => {
+    state.initialBoundsFrames.delete(firstFrame);
+    let secondFrame = null;
+    secondFrame = window.requestAnimationFrame(() => {
+      state.initialBoundsFrames.delete(secondFrame);
+      if (!state.map || state.initialBoundsFitted) {
+        state.initialBoundsFitScheduled = false;
+        return;
+      }
+      const map = state.map;
+      state.mapInteractionActive = true;
+      map.setOptions({ maxZoom: 14 });
+      google.maps.event.addListenerOnce(map, "idle", () => {
+        if (state.map !== map) return;
+        if (map.getZoom() > 14) map.setZoom(14);
+        map.setOptions({ maxZoom: undefined });
+      });
+      map.fitBounds(bounds, { top: 80, right: 80, bottom: 120, left: 80 });
+      state.initialBoundsFitted = true;
+      state.initialBoundsFitScheduled = false;
+    });
+    state.initialBoundsFrames.add(secondFrame);
+  });
+  state.initialBoundsFrames.add(firstFrame);
+}
+
+function createInfoWindow() {
+  const infoWindow = new state.InfoWindow({ maxWidth: 280 });
+  state.mapListeners.push(infoWindow.addListener("closeclick", () => {
+    state.activePopup = null;
+  }));
+  return infoWindow;
+}
+
+function openInfoWindow(reading, marker = state.markers.get(reading.node_id), source = "reading") {
+  if (!marker || !state.infoWindow) return;
+  state.activePopup = { nodeId: reading.node_id, reading, source };
+  state.infoWindow.setContent(infoContent(reading));
+  state.infoWindow.open({ map: state.map, anchor: marker });
+}
+
+function removeMarkerListener(nodeId) {
+  const listener = state.markerListeners.get(nodeId);
+  if (listener) google.maps.event.removeListener(listener);
+  state.markerListeners.delete(nodeId);
+}
+
+function updateMarkers(readings, animateMobile = false) {
   const visible = new Set();
   for (const reading of readings) {
     const lat = Number(reading.lat);
     const lng = Number(reading.lon);
-    if (!Number.isFinite(lat) || !Number.isFinite(lng) || reading.fix === false || reading.fix === 0) continue;
+    if (!hasMapPosition(reading)) continue;
     visible.add(reading.node_id);
     const position = { lat, lng };
     let marker = state.markers.get(reading.node_id);
@@ -178,26 +567,43 @@ function updateMarkers(readings) {
         title: reading.node_id,
         content: markerContent(reading),
       });
-      marker.addListener("click", () => {
+      state.markerListeners.set(reading.node_id, marker.addListener("click", () => {
         const latest = currentReadings().find((item) => item.node_id === reading.node_id) || reading;
-        state.infoWindow.setContent(infoContent(latest));
-        state.infoWindow.open({ map: state.map, anchor: marker });
-      });
+        openInfoWindow(latest, marker);
+      }));
       state.markers.set(reading.node_id, marker);
+      state.markerTargets.set(reading.node_id, position);
     } else {
-      marker.position = position;
+      const previousTarget = state.markerTargets.get(reading.node_id);
+      const targetChanged = !previousTarget
+        || coordinateDistanceMeters(previousTarget, position) > 0.1;
+      if (animateMobile && state.selectedTime === null && reading.mode === "mobile") {
+        if (targetChanged) animateMarker(marker, reading.node_id, position);
+      } else if (
+        state.selectedTime !== null
+        || targetChanged
+        || !state.markerAnimations.has(reading.node_id)
+      ) {
+        cancelMarkerAnimation(reading.node_id);
+        marker.position = position;
+      }
+      state.markerTargets.set(reading.node_id, position);
       marker.content = markerContent(reading);
     }
     marker.title = `${reading.node_id}${anomalyOf(reading) ? " · Alert" : ""}`;
   }
   for (const [nodeId, marker] of state.markers) {
     if (!visible.has(nodeId)) {
+      cancelMarkerAnimation(nodeId);
+      state.markerTargets.delete(nodeId);
+      removeMarkerListener(nodeId);
       marker.map = null;
       state.markers.delete(nodeId);
     } else {
       marker.map = state.map;
     }
   }
+  if (visible.size) markStartup("markers-drawn");
 }
 
 function removeTrails() {
@@ -248,26 +654,24 @@ function updateTrails() {
 }
 
 function channelColor(value) {
-  if (state.layer === "noise_idx") {
-    const normalized = Math.max(0, Math.min(1, (value - 25) / 60));
-    return normalized < 0.35 ? "#4cae89" : normalized < 0.65 ? "#d2c75b" : normalized < 0.82 ? "#ec9a48" : "#d9514c";
+  const normalized = state.layer === "noise_idx"
+    ? Math.max(0, Math.min(1, (value - 25) / 60))
+    : Math.max(0, Math.min(1, (value - 0.45) / 0.55));
+  let color = COLOR_STOPS[state.layer][0].color;
+  for (const stop of COLOR_STOPS[state.layer]) {
+    if (normalized < stop.at) break;
+    color = stop.color;
   }
-  const normalized = Math.max(0, Math.min(1, (value - 0.45) / 0.55));
-  return normalized < 0.3 ? "#d9514c" : normalized < 0.62 ? "#ec9a48" : normalized < 0.83 ? "#d2c75b" : "#4cae89";
+  return color;
 }
 
 function updateSurface(readings) {
   state.map.data.forEach((feature) => state.map.data.remove(feature));
   const samples = readings
     .filter((reading) => (
-      reading.lat !== null
-      && reading.lat !== undefined
-      && reading.lon !== null
-      && reading.lon !== undefined
+      hasMapPosition(reading)
       && reading[state.layer] !== null
       && reading[state.layer] !== undefined
-      && reading.fix !== false
-      && reading.fix !== 0
     ))
     .map((reading) => ({
       lat: Number(reading.lat),
@@ -275,7 +679,12 @@ function updateSurface(readings) {
       value: Number(reading[state.layer]),
     }))
     .filter((item) => Number.isFinite(item.lat) && Number.isFinite(item.lng) && Number.isFinite(item.value));
-  if (!samples.length) return;
+  if (!samples.length) {
+    state.heatmapReady = true;
+    markStartup("heatmap-drawn");
+    revealMapContent();
+    return;
+  }
 
   const cellMeters = 75;
   const latitudeStep = cellMeters / 111320;
@@ -329,25 +738,58 @@ function updateSurface(readings) {
     strokeWeight: 0.5,
     clickable: false,
   }));
+  state.heatmapReady = true;
+  markStartup("heatmap-drawn");
+  revealMapContent();
+}
+
+function scheduleSurfaceUpdate() {
+  const timedOut = state.mapRevealTimedOut;
+  if (
+    !state.mapRevealRequested
+    || (!state.firstMapIdle && !timedOut)
+    || (state.mapInteractionActive && !timedOut)
+  ) {
+    return;
+  }
+  if (state.surfaceRenderFrame !== null) return;
+  state.surfaceRenderFrame = window.requestAnimationFrame(() => {
+    state.surfaceRenderFrame = null;
+    const revealTimedOut = state.mapRevealTimedOut;
+    if (
+      !state.mapRevealRequested
+      || (!state.firstMapIdle && !revealTimedOut)
+      || (state.mapInteractionActive && !revealTimedOut)
+      || !state.map
+    ) {
+      return;
+    }
+    updateSurface(currentReadings());
+  });
 }
 
 function updateSummary(readings) {
-  const allLatest = currentReadings(null);
   $("#kpi-nodes").textContent = String(readings.length);
   $("#kpi-air").textContent = formatValue(numericAverage(readings, "gas_ratio"), 2);
   $("#kpi-noise").textContent = formatValue(numericAverage(readings, "noise_idx"));
-  const activeEvents = allLatest.filter(anomalyOf).length;
-  $("#kpi-events").textContent = String(activeEvents);
-  $("#map-subheading").textContent = readings.length
-    ? `${readings.length} node${readings.length === 1 ? "" : "s"} · ${state.selectedTime === null ? "current readings" : "historical view"}`
-    : "No positioned nodes in this time range";
 }
 
-function renderMapData() {
+function renderMapData(animateMobile = false) {
   const readings = currentReadings();
-  updateMarkers(readings);
+  if (!state.map || !state.AdvancedMarkerElement || !state.mapRevealRequested) {
+    updateSummary(readings);
+    displayLayer();
+    return;
+  }
+  if (state.mapInitialPaintPending) {
+    updateSummary(readings);
+    displayLayer();
+    return;
+  }
+  updateMarkers(readings, animateMobile);
+  fitInitialMapBounds(readings);
   updateTrails();
-  updateSurface(readings);
+  scheduleSurfaceUpdate();
   updateSummary(readings);
   displayLayer();
 }
@@ -360,7 +802,7 @@ function renderLog() {
   const list = $("#log-list");
   const events = [...state.events].sort((a, b) => Date.parse(eventTime(b)) - Date.parse(eventTime(a)));
   $("#event-count").textContent = String(events.length);
-  $("#kpi-events").textContent = String(events.length);
+  $("#header-event-count").textContent = String(events.length);
   list.replaceChildren();
   if (!events.length) {
     const empty = document.createElement("div");
@@ -373,12 +815,6 @@ function renderLog() {
     const item = document.createElement("button");
     item.type = "button";
     item.className = "log-item";
-    item.style.width = "100%";
-    item.style.borderTop = "0";
-    item.style.borderRight = "0";
-    item.style.borderLeft = "0";
-    item.style.background = "transparent";
-    item.style.textAlign = "left";
     const mark = document.createElement("span");
     mark.className = `event-mark${event.severity === "high" ? " fault" : ""}`;
     const copy = document.createElement("span");
@@ -415,30 +851,58 @@ function focusEvent(event) {
   state.map.setZoom(Math.max(state.map.getZoom() || 13, 16));
   const marker = state.markers.get(event.node_id);
   if (marker) {
-    state.infoWindow.setContent(infoContent({
+    openInfoWindow({
       ...event,
       ts: eventTime(event),
       event_label: event.event_label,
-      gas_ratio: null,
-      noise_idx: null,
-      temp: null,
-      rh: null,
-    }));
-    state.infoWindow.open({ map: state.map, anchor: marker });
+    }, marker, "event");
   }
 }
 
 function mergeReading(reading) {
   if (!reading || typeof reading !== "object" || !reading.node_id || !reading.ts) return;
+  if (reading.location_source) {
+    state.locationSources.set(reading.node_id, reading.location_source);
+  }
   const timestamp = Date.parse(reading.ts);
   if (!Number.isFinite(timestamp)) return;
   const bucket = Math.floor(timestamp / 60000) * 60000;
   const bucketTime = new Date(bucket).toISOString().replace(/\.\d{3}Z$/, "Z");
   const index = state.readings.findIndex((item) => item.node_id === reading.node_id && item.ts === bucketTime);
-  const normalized = { ...reading, ts: bucketTime };
+  const normalized = {
+    ...reading,
+    ...(state.locationSources.has(reading.node_id)
+      ? { location_source: state.locationSources.get(reading.node_id) }
+      : {}),
+    ts: bucketTime,
+  };
+  state.latestLiveReadings.set(reading.node_id, normalized);
   if (index >= 0) state.readings[index] = { ...state.readings[index], ...normalized };
   else state.readings.push(normalized);
   state.readings = state.readings.filter((item) => Date.parse(item.ts) >= Date.now() - 24 * 60 * 60 * 1000);
+}
+
+function upsertLiveEvent(packet) {
+  if (packet.event_id === null || packet.event_id === undefined) return;
+  const index = state.events.findIndex(
+    (event) => String(event.id) === String(packet.event_id),
+  );
+  if (index >= 0) {
+    state.events[index] = {
+      ...state.events[index],
+      end_ts: packet.end_ts || state.events[index].end_ts,
+      severity: packet.severity || state.events[index].severity,
+    };
+  } else {
+    state.events.unshift({
+      ...packet,
+      id: packet.event_id,
+      start_ts: packet.start_ts || packet.ts,
+      end_ts: packet.end_ts || packet.ts,
+    });
+  }
+  state.events = state.events.slice(0, 200);
+  renderLog();
 }
 
 function connectWebSocket() {
@@ -447,7 +911,9 @@ function connectWebSocket() {
   const socket = new WebSocket(`${protocol}//${window.location.host}/ws`);
   state.ws = socket;
   socket.addEventListener("open", () => {
-    setConnectionStatus(true);
+    state.connectionLost = false;
+    state.wsConnectedAt = Date.now();
+    setConnectionStatus();
     hideError();
   });
   socket.addEventListener("message", (message) => {
@@ -458,24 +924,22 @@ function connectWebSocket() {
       console.error("Ignoring invalid telemetry message", error);
       return;
     }
+    state.lastMessageAt = Date.now();
+    setConnectionStatus();
     mergeReading(packet);
-    if (packet.event_label && packet.event_label !== "Normal" || packet.is_fault) {
-      state.events.unshift({
-        ...packet,
-        start_ts: packet.ts,
-        end_ts: packet.ts,
-        severity: packet.is_fault ? "high" : "medium",
-      });
-      state.events = state.events.slice(0, 200);
-      renderLog();
+    if ((packet.event_label && packet.event_label !== "Normal") || packet.is_fault) {
+      upsertLiveEvent(packet);
     }
-    if (state.selectedTime === null) renderMapData();
+    if (state.selectedTime === null) renderMapData(true);
   });
   socket.addEventListener("close", () => {
-    setConnectionStatus(false);
+    setConnectionStatus(true);
     state.reconnectTimer = window.setTimeout(connectWebSocket, 2500);
   });
-  socket.addEventListener("error", () => socket.close());
+  socket.addEventListener("error", () => {
+    setConnectionStatus(true);
+    socket.close();
+  });
 }
 
 function updateReplayReadout(value = state.selectedTime) {
@@ -497,6 +961,32 @@ function selectedTimeForSlider(value) {
   return state.historyStart + (state.historyEnd - state.historyStart) * fraction;
 }
 
+function shouldAutoCollapseLegend() {
+  return window.innerWidth < 1100
+    || (state.eventsOpen && window.innerWidth < 1440);
+}
+
+function updateLegendCollapse() {
+  const collapsed = shouldAutoCollapseLegend() || !state.legendExpanded;
+  const legend = $("#map-legend");
+  legend.classList.toggle("is-collapsed", collapsed);
+  $("#legend-toggle").setAttribute("aria-expanded", String(!collapsed));
+}
+
+function setEventsOpen(open) {
+  state.eventsOpen = open;
+  const drawer = $("#log-drawer");
+  drawer.classList.toggle("is-open", open);
+  drawer.setAttribute("aria-hidden", String(!open));
+  if (open) drawer.removeAttribute("inert");
+  else drawer.setAttribute("inert", "");
+  $("#events-toggle").setAttribute("aria-expanded", String(open));
+  $(".workspace").classList.toggle("events-open", open);
+  updateLegendCollapse();
+  if (open) $("#events-close").focus();
+  else $("#events-toggle").focus();
+}
+
 function setupControls() {
   document.querySelectorAll("[data-layer]").forEach((button) => {
     button.addEventListener("click", () => {
@@ -511,15 +1001,27 @@ function setupControls() {
     state.filter = event.target.value;
     renderMapData();
   });
-  $("#drawer-toggle").addEventListener("click", () => {
-    const drawer = $("#log-drawer");
-    const collapsed = drawer.classList.toggle("collapsed");
-    $("#drawer-toggle").setAttribute("aria-expanded", String(!collapsed));
-    $("#drawer-toggle").setAttribute("aria-label", collapsed ? "Expand event log" : "Collapse event log");
-    $("#drawer-icon").innerHTML = collapsed
-      ? '<path d="m6 12 4-4 4 4"></path>'
-      : '<path d="m6 8 4 4 4-4"></path>';
+  $("#events-toggle").addEventListener("click", () => setEventsOpen(!state.eventsOpen));
+  $("#events-close").addEventListener("click", () => setEventsOpen(false));
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && state.eventsOpen) setEventsOpen(false);
   });
+  $("#legend-toggle").addEventListener("click", () => {
+    if (shouldAutoCollapseLegend()) return;
+    state.legendExpanded = !state.legendExpanded;
+    updateLegendCollapse();
+  });
+  window.addEventListener("resize", updateLegendCollapse);
+  $("#theme-toggle").addEventListener("click", () => {
+    const modes = ["system", "light", "dark"];
+    applyTheme(modes[(modes.indexOf(state.themeMode) + 1) % modes.length]);
+  });
+  const systemTheme = window.matchMedia("(prefers-color-scheme: dark)");
+  systemTheme.addEventListener("change", () => {
+    if (state.themeMode === "system") applyTheme("system");
+  });
+  updateThemeChrome();
+  updateLegendCollapse();
   $("#history-slider").addEventListener("input", (event) => {
     stopPlayback();
     const value = Number(event.target.value);
@@ -557,13 +1059,40 @@ function stopPlayback() {
 }
 
 async function loadHistory() {
-  const response = await fetch("/api/history");
+  const eventsAtRequest = new Map(state.events.map((event) => [String(event.id), event]));
+  const response = await fetch("/api/history", { cache: "no-store" });
   if (!response.ok) throw new Error(`History request failed (HTTP ${response.status}).`);
   const history = await response.json();
   state.historyStart = Date.parse(history.start_ts);
   state.historyEnd = Date.parse(history.end_ts);
-  state.readings = Array.isArray(history.readings) ? history.readings : [];
-  state.events = Array.isArray(history.events) ? history.events : [];
+  const historyReadings = Array.isArray(history.readings)
+    ? [...history.readings]
+    : [];
+  for (const liveReading of state.latestLiveReadings.values()) {
+    const liveTimestamp = Date.parse(liveReading.ts);
+    if (liveTimestamp < state.historyStart || liveTimestamp > state.historyEnd) continue;
+    const existing = historyReadings.findIndex(
+      (reading) => reading.node_id === liveReading.node_id && reading.ts === liveReading.ts,
+    );
+    if (existing >= 0) historyReadings[existing] = liveReading;
+    else historyReadings.push(liveReading);
+  }
+  state.readings = historyReadings
+    .map((reading) => ({
+      ...reading,
+      ...(state.locationSources.has(reading.node_id)
+        ? { location_source: state.locationSources.get(reading.node_id) }
+        : {}),
+    }));
+  const mergedEvents = new Map(
+    (Array.isArray(history.events) ? history.events : [])
+      .map((event) => [String(event.id), event]),
+  );
+  for (const event of state.events) {
+    const eventId = String(event.id);
+    if (eventsAtRequest.get(eventId) !== event) mergedEvents.set(eventId, event);
+  }
+  state.events = [...mergedEvents.values()];
   const slider = $("#history-slider");
   if (state.selectedTime === null) {
     slider.value = slider.max;
@@ -574,6 +1103,7 @@ async function loadHistory() {
   updateReplayReadout();
   renderMapData();
   renderLog();
+  markStartup("history-rendered");
 }
 
 async function refreshSnapshot() {
@@ -588,32 +1118,41 @@ async function refreshSnapshot() {
 
 async function initialize() {
   setupControls();
+  state.statusTimer = window.setInterval(setConnectionStatus, 1000);
+  setConnectionStatus();
+  startMapRevealDeadline();
   try {
-    const configResponse = await fetch("/api/config");
-    if (!configResponse.ok) throw new Error(`Configuration request failed (HTTP ${configResponse.status}).`);
-    const config = await configResponse.json();
+    let historyFailed = false;
+    let historyError;
+    const historyPromise = loadHistory().catch((error) => {
+      historyFailed = true;
+      historyError = error;
+    });
+    connectWebSocket();
+    const config = await window.__anmConfigPromise;
+    markStartup("config-received");
     const { Map, InfoWindow, AdvancedMarkerElement } = await loadGoogleMaps(config.google_maps_api_key);
     state.Map = Map;
     state.InfoWindow = InfoWindow;
     state.AdvancedMarkerElement = AdvancedMarkerElement;
-    state.map = new Map($("#map"), {
-      center: { lat: 40.5897, lng: 49.6686 },
-      zoom: 13,
-      mapId: config.map_id || undefined,
-      mapTypeControl: false,
-      streetViewControl: false,
-      fullscreenControl: false,
-      clickableIcons: false,
-      gestureHandling: "greedy",
+    state.mapId = config.map_id || undefined;
+    state.map = createMap();
+    markStartup("map-created");
+    attachMapLifecycleListeners(state.map);
+    state.mapInitialPaintPending = true;
+    state.infoWindow = createInfoWindow();
+    window.requestAnimationFrame(() => {
+      if (!state.map) return;
+      state.mapInitialPaintPending = false;
+      renderMapData();
     });
-    state.infoWindow = new InfoWindow({ maxWidth: 280 });
-    await loadHistory();
-    connectWebSocket();
+    await historyPromise;
+    if (historyFailed) throw historyError;
     state.refreshTimer = window.setInterval(refreshSnapshot, 60000);
   } catch (error) {
     console.error("Dashboard initialization failed", error);
     showError(error.message || "The dashboard could not be initialized.");
-    setConnectionStatus(false);
+    setConnectionStatus(true);
   }
 }
 

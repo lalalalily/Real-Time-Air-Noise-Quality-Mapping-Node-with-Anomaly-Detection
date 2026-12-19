@@ -3,10 +3,14 @@
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 import math
 from numbers import Real
+import os
 from pathlib import Path
+import pickle
 import random
+import tempfile
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -14,6 +18,8 @@ import joblib
 import numpy as np
 from sklearn.ensemble import IsolationForest
 
+
+logger = logging.getLogger(__name__)
 
 UTC = timezone.utc
 BAKU = ZoneInfo("Asia/Baku")
@@ -167,6 +173,48 @@ def fit_baselines(
     return baselines, model, threshold
 
 
+def _baseline_cache_state() -> dict[str, Any]:
+    return {
+        "l3_baselines": dict(_l3_baselines),
+        "l4_model": _l4_model,
+        "l4_score_threshold": _l4_score_threshold,
+    }
+
+
+def _write_baseline_cache(cache_path: Path) -> None:
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f"{cache_path.name}.tmp-{os.getpid()}-",
+            dir=cache_path.parent,
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            joblib.dump(_baseline_cache_state(), temporary_file)
+            temporary_file.flush()
+            os.fsync(temporary_file.fileno())
+        os.replace(temporary_path, cache_path)
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def _corrupt_cache_path(cache_path: Path) -> Path:
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    corrupt_path = cache_path.with_name(f"{cache_path.name}.corrupt-{timestamp}")
+    suffix = 1
+    while corrupt_path.exists():
+        corrupt_path = cache_path.with_name(
+            f"{cache_path.name}.corrupt-{timestamp}-{suffix}"
+        )
+        suffix += 1
+    return corrupt_path
+
+
 def initialize_detector(
     training_path: str | Path = "/app/data/train_data.jsonl",
     baseline_path: str | Path = "/app/data/detector_baseline.joblib",
@@ -175,16 +223,38 @@ def initialize_detector(
     global _l4_model, _l4_score_threshold
     cache_path = Path(baseline_path)
     if cache_path.is_file():
-        state = joblib.load(cache_path)
-        cached_baselines = state.get("l3_baselines", {})
-        if cached_baselines and all(
-            isinstance(key, tuple) and len(key) == 4 for key in cached_baselines
-        ):
-            _l3_baselines.clear()
-            _l3_baselines.update(cached_baselines)
-            _l4_model = state["l4_model"]
-            _l4_score_threshold = float(state["l4_score_threshold"])
-            return
+        try:
+            state = joblib.load(cache_path)
+        except (
+            EOFError,
+            pickle.UnpicklingError,
+            ValueError,
+            OSError,
+            TypeError,
+            AttributeError,
+            KeyError,
+            IndexError,
+            ImportError,
+        ) as error:
+            corrupt_path = _corrupt_cache_path(cache_path)
+            logger.warning(
+                "Detector baseline cache %s is unreadable (%s); moving it to %s "
+                "and refitting",
+                cache_path,
+                error,
+                corrupt_path,
+            )
+            cache_path.rename(corrupt_path)
+        else:
+            cached_baselines = state.get("l3_baselines", {})
+            if cached_baselines and all(
+                isinstance(key, tuple) and len(key) == 4 for key in cached_baselines
+            ):
+                _l3_baselines.clear()
+                _l3_baselines.update(cached_baselines)
+                _l4_model = state["l4_model"]
+                _l4_score_threshold = float(state["l4_score_threshold"])
+                return
 
     baselines, model, threshold = fit_baselines(training_path)
     _l3_baselines.clear()
@@ -192,14 +262,7 @@ def initialize_detector(
     _l4_model = model
     _l4_score_threshold = threshold
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    joblib.dump(
-        {
-            "l3_baselines": dict(_l3_baselines),
-            "l4_model": _l4_model,
-            "l4_score_threshold": _l4_score_threshold,
-        },
-        cache_path,
-    )
+    _write_baseline_cache(cache_path)
 
 
 def _logical_anomalous_channels(
@@ -237,14 +300,7 @@ def save_detector_baseline(
         raise RuntimeError("detector must be initialized before saving its baseline")
     cache_path = Path(baseline_path)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    joblib.dump(
-        {
-            "l3_baselines": dict(_l3_baselines),
-            "l4_model": _l4_model,
-            "l4_score_threshold": _l4_score_threshold,
-        },
-        cache_path,
-    )
+    _write_baseline_cache(cache_path)
 
 
 def _l3_bucket(

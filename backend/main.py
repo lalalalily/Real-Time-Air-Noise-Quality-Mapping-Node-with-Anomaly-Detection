@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import math
 import os
 import ssl
 from typing import Any
@@ -30,6 +31,9 @@ from backend.detector import (
 
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_FALLBACK_LAT = 40.320071
+DEFAULT_FALLBACK_LON = 49.827177
 
 
 class ConnectionManager:
@@ -57,6 +61,16 @@ class ConnectionManager:
 
 
 connections = ConnectionManager()
+location_sources: dict[str, str] = {}
+
+SEVERITY_RANK = {
+    "info": 0,
+    "low": 1,
+    "warning": 2,
+    "medium": 2,
+    "high": 3,
+    "critical": 4,
+}
 
 
 def _reject_json_constant(value: str) -> None:
@@ -80,6 +94,12 @@ def _parse_utc_timestamp(value: Any) -> datetime:
     if timestamp.tzinfo is None or timestamp.utcoffset() != timedelta(0):
         raise ValueError("ts must be a timezone-aware ISO-8601 UTC timestamp")
     return timestamp.astimezone(timezone.utc)
+
+
+def _utc_naive(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 def parse_batch(payload: bytes | str) -> list[dict[str, Any]]:
@@ -107,39 +127,130 @@ def _validate_node(record: dict[str, Any], topic_node: str) -> datetime:
     return _parse_utc_timestamp(record.get("ts"))
 
 
+def _has_valid_gps_coordinates(packet: dict[str, Any]) -> bool:
+    latitude = packet.get("lat")
+    longitude = packet.get("lon")
+    if latitude is None or longitude is None:
+        return False
+    if isinstance(latitude, bool) or isinstance(longitude, bool):
+        return False
+    try:
+        latitude_value = float(latitude)
+        longitude_value = float(longitude)
+    except (TypeError, ValueError):
+        return False
+    return (
+        math.isfinite(latitude_value)
+        and math.isfinite(longitude_value)
+        and -90 <= latitude_value <= 90
+        and -180 <= longitude_value <= 180
+        and (latitude_value != 0 or longitude_value != 0)
+    )
+
+
+def _fallback_coordinates() -> tuple[float, float]:
+    try:
+        latitude = float(
+            os.getenv("DEFAULT_FALLBACK_LAT", str(DEFAULT_FALLBACK_LAT))
+        )
+        longitude = float(
+            os.getenv("DEFAULT_FALLBACK_LON", str(DEFAULT_FALLBACK_LON))
+        )
+    except ValueError as exc:
+        raise ValueError("fallback coordinates must be numeric") from exc
+    if (
+        not math.isfinite(latitude)
+        or not math.isfinite(longitude)
+        or not -90 <= latitude <= 90
+        or not -180 <= longitude <= 180
+        or (latitude == 0 and longitude == 0)
+    ):
+        raise ValueError("fallback coordinates must be valid non-zero coordinates")
+    return latitude, longitude
+
+
 async def _persist_packet(
     detected: dict[str, Any],
     backfill: bool,
-) -> Event | None:
+) -> tuple[Event | None, bool]:
     event = None
+    event_created = False
     if not backfill and (
         detected["is_fault"] or detected["event_label"] != "Normal"
     ):
         timestamp = _parse_utc_timestamp(detected["ts"])
-        event = Event(
-            node_id=detected["node_id"],
-            start_ts=timestamp.replace(tzinfo=None),
-            end_ts=timestamp.replace(tzinfo=None),
-            lat=detected.get("lat"),
-            lon=detected.get("lon"),
-            triggered_layers=detected["triggered_layers"],
-            event_label=detected["event_label"],
-            severity="high" if detected["is_fault"] else "medium",
-            sim=detected["sim"],
-        )
+        timestamp_naive = _utc_naive(timestamp)
+        severity = "high" if detected["is_fault"] else "medium"
 
     async with SessionLocal() as session:
         async with session.begin():
+            if not backfill and (
+                detected["is_fault"] or detected["event_label"] != "Normal"
+            ):
+                latest_result = await session.execute(
+                    select(Event)
+                    .where(Event.node_id == detected["node_id"])
+                    .order_by(Event.end_ts.desc(), Event.id.desc())
+                    .limit(1)
+                )
+                latest_event = latest_result.scalar_one_or_none()
+                if (
+                    latest_event is not None
+                    and latest_event.event_label == detected["event_label"]
+                    and (timestamp_naive - _utc_naive(latest_event.end_ts)).total_seconds()
+                    <= 15
+                ):
+                    previous_end = _utc_naive(latest_event.end_ts)
+                    normal_result = None
+                    if timestamp_naive > previous_end:
+                        normal_result = await session.execute(
+                            select(Reading)
+                            .where(
+                                Reading.node_id == detected["node_id"],
+                                Reading.ts > previous_end,
+                                Reading.ts <= timestamp_naive,
+                                Reading.event_label == "Normal",
+                            )
+                            .limit(1)
+                        )
+                    normal_reading = (
+                        normal_result.scalar_one_or_none()
+                        if normal_result is not None
+                        else None
+                    )
+                    if normal_reading is None:
+                        event = latest_event
+                        if timestamp_naive > previous_end:
+                            event.end_ts = timestamp_naive
+                        previous_rank = SEVERITY_RANK.get(
+                            str(event.severity).lower(), -1
+                        )
+                        new_rank = SEVERITY_RANK.get(severity, -1)
+                        if new_rank > previous_rank:
+                            event.severity = severity
+
+                if event is None:
+                    event = Event(
+                        node_id=detected["node_id"],
+                        start_ts=timestamp_naive,
+                        end_ts=timestamp_naive,
+                        lat=detected.get("lat"),
+                        lon=detected.get("lon"),
+                        triggered_layers=detected["triggered_layers"],
+                        event_label=detected["event_label"],
+                        severity=severity,
+                        sim=detected["sim"],
+                    )
+                    event_created = True
+                    session.add(event)
             await insert_reading(detected, session=session)
-            if event is not None:
-                session.add(event)
-    return event
+    return event, event_created
 
 
 async def _persist_with_retry(
     detected: dict[str, Any],
     backfill: bool,
-) -> Event | None:
+) -> tuple[Event | None, bool]:
     delays = (0.2, 0.5)
     for attempt in range(3):
         try:
@@ -166,13 +277,33 @@ async def process_packet(packet: dict[str, Any], backfill: bool = False) -> None
     detected = detect_packet(packet, backfill=backfill)
     if detected.get("duplicate"):
         return
+    detected = dict(detected)
+    if _has_valid_gps_coordinates(packet):
+        detected["location_source"] = "gps"
+    else:
+        latitude, longitude = _fallback_coordinates()
+        detected["lat"] = latitude
+        detected["lon"] = longitude
+        detected["location_source"] = "configured_fallback"
+        logger.info(
+            "Using configured location fallback for node %s "
+            "(location_source=%s, lat=%s, lon=%s)",
+            node_id,
+            detected["location_source"],
+            latitude,
+            longitude,
+        )
     live_timestamp = (
         last_live_ts.get(node_id)
         if not backfill and isinstance(node_id, str)
         else None
     )
     try:
-        event = await _persist_with_retry(detected, backfill)
+        persisted = await _persist_with_retry(detected, backfill)
+        if isinstance(persisted, tuple):
+            event, event_created = persisted
+        else:
+            event, event_created = persisted, persisted is not None
     except SQLAlchemyError:
         if (
             live_timestamp is not None
@@ -185,14 +316,33 @@ async def process_packet(packet: dict[str, Any], backfill: bool = False) -> None
                 last_live_ts[node_id] = previous_live_ts
         raise
 
-    if event is not None:
+    if not backfill and isinstance(node_id, str):
+        location_sources[node_id] = detected["location_source"]
+
+    if event is not None and event_created:
         await dispatch_telegram_alert(
             detected,
             severity=event.severity,
             backfill=backfill,
         )
     if not backfill:
-        await connections.broadcast(detected)
+        payload = dict(detected)
+        if event is not None:
+            payload.update(
+                {
+                    "event_id": event.id,
+                    "start_ts": _utc_naive(event.start_ts)
+                    .replace(tzinfo=timezone.utc)
+                    .isoformat()
+                    .replace("+00:00", "Z"),
+                    "end_ts": _utc_naive(event.end_ts)
+                    .replace(tzinfo=timezone.utc)
+                    .isoformat()
+                    .replace("+00:00", "Z"),
+                    "severity": event.severity,
+                }
+            )
+        await connections.broadcast(payload)
 
 
 async def handle_mqtt_message(topic: str, payload: bytes | str) -> None:
@@ -370,6 +520,16 @@ app.state.mqtt_connected = False
 app.state.last_message_ts = None
 
 
+@app.middleware("http")
+async def disable_static_asset_caching(request, call_next):
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.lower().endswith(
+        (".html", ".js", ".css")
+    ):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
     db_ok = False
@@ -442,6 +602,15 @@ async def history() -> dict[str, Any]:
             Event.event_label,
             Event.severity,
             Event.sim,
+            Reading.gas_ratio,
+            Reading.noise_idx,
+            Reading.temp,
+            Reading.rh,
+        )
+        .outerjoin(
+            Reading,
+            (Reading.node_id == Event.node_id)
+            & (Reading.ts == Event.start_ts),
         )
         .where(Event.start_ts >= start_utc, Event.start_ts < end_utc)
         .order_by(Event.start_ts.desc())
@@ -462,11 +631,18 @@ async def history() -> dict[str, Any]:
         }
         for row in event_rows
     ]
+    readings = []
+    for row in reading_rows:
+        reading = dict(row)
+        source = location_sources.get(reading["node_id"])
+        if source is not None:
+            reading["location_source"] = source
+        readings.append(reading)
     return {
         "start_ts": start.isoformat().replace("+00:00", "Z"),
         "end_ts": end.isoformat().replace("+00:00", "Z"),
         "bucket_seconds": 60,
-        "readings": [dict(row) for row in reading_rows],
+        "readings": readings,
         "events": events,
     }
 
