@@ -8,3 +8,5 @@ __pycache__/
 .pytest_cache/
 *.db
 *.sqlite*
+firmware/**/secrets.h
+firmware/**/build/
