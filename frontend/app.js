@@ -4,14 +4,22 @@ performance.mark("anm:script-start");
 
 const STALE_AFTER_MS = 15000;
 const OFFLINE_AFTER_MS = 60000;
-const ACTIVE_EVENT_WINDOW_MS = 30 * 60 * 1000;
+const ACTIVE_EPISODE_MS = 20000;
+const AIR_WARN_BELOW = 0.80;
+const AIR_FAULT_BELOW = 0.60;
+const NOISE_WARN_ABOVE = 70;
+const NOISE_FAULT_ABOVE = 85;
 const TRAIL_WINDOW_MS = 30 * 60 * 1000;
 const TRAIL_SAMPLE_INTERVAL_MS = 30 * 1000;
+const SHOW_NODE_TRAILS = false;
+const TIMELINE_BUCKET_MS = 15 * 60 * 1000;
+const TIMELINE_BUCKET_COUNT = 96;
+const TIMELINE_THUMB_INSET_PX = 7;
 const INITIAL_FIT_MAX_ZOOM = 15;
 const HEATMAP_ALPHA = Object.freeze({ light: 0.23, dark: 0.32 });
 const MARKER_DIMENSIONS = Object.freeze({
   fixed: Object.freeze({ width: 40, height: 48 }),
-  mobile: Object.freeze({ width: 44, height: 52 }),
+  mobile: Object.freeze({ width: 46, height: 56 }),
   real: Object.freeze({ width: 48, height: 56 }),
 });
 const NODE_CATEGORY_OPTIONS = Object.freeze([
@@ -76,6 +84,9 @@ const state = {
   heatmapDrawCount: 0,
   heatmapOpacity: null,
   trails: [],
+  eventLaneDirty: true,
+  coverageDirty: true,
+  timelineCoverage: Array(TIMELINE_BUCKET_COUNT).fill(false),
   historyStart: null,
   historyEnd: null,
   historyLoaded: false,
@@ -115,7 +126,12 @@ const BAKU_REPLAY_TIME = new Intl.DateTimeFormat("en-GB", {
   minute: "2-digit",
   second: "2-digit",
   hour12: false,
-  timeZoneName: "short",
+});
+const BAKU_CLOCK_TIME = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Asia/Baku",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
 });
 
 function showError(message) {
@@ -414,6 +430,11 @@ function currentReadings(at = state.selectedTime) {
     const previous = latest.get(reading.node_id);
     if (!previous || Date.parse(previous.ts) < ts) latest.set(reading.node_id, reading);
   }
+  if (at === null) {
+    for (const reading of state.latestLiveReadings.values()) {
+      latest.set(reading.node_id, reading);
+    }
+  }
   return [...latest.values()].filter((reading) => {
     return nodeSelected(reading.node_id, reading);
   });
@@ -440,8 +461,67 @@ function relativeTime(value) {
   return `${Math.floor(hours / 24)}d ago`;
 }
 
-function anomalyOf(reading) {
-  return Boolean(reading.is_fault) || (reading.event_label && reading.event_label !== "Normal");
+function nodeStatus(reading, episodes, layer, nowMs) {
+  const liveTimestamp = Number.isFinite(reading.liveReceivedAtMs)
+    ? reading.liveReceivedAtMs
+    : Date.parse(reading.ts);
+  if (!Number.isFinite(liveTimestamp) || nowMs - liveTimestamp > OFFLINE_AFTER_MS) {
+    return { level: "offline", reason: "no live reading within 60 s" };
+  }
+
+  const activeEpisodes = episodes.filter((event) => {
+    if (event.node_id !== reading.node_id) return false;
+    const start = Date.parse(event.start_ts || event.ts || event.end_ts);
+    const end = Date.parse(event.end_ts || event.ts || event.start_ts);
+    return Number.isFinite(start) && Number.isFinite(end)
+      && start <= nowMs && end <= nowMs
+      && nowMs - end <= ACTIVE_EPISODE_MS;
+  });
+  if (reading.is_fault === true) return { level: "fault", reason: "is_fault=true" };
+  if (activeEpisodes.some((event) => event.severity === "high")) {
+    return { level: "fault", reason: "active high episode" };
+  }
+
+  const value = Number(reading[layer]);
+  if (Number.isFinite(value)) {
+    if (layer === "gas_ratio" && value < AIR_FAULT_BELOW) {
+      return { level: "fault", reason: `below ${AIR_FAULT_BELOW.toFixed(2)}` };
+    }
+    if (layer === "noise_idx" && value > NOISE_FAULT_ABOVE) {
+      return { level: "fault", reason: `above ${NOISE_FAULT_ABOVE} dB` };
+    }
+  }
+
+  if (activeEpisodes.some((event) => event.severity === "medium")) {
+    return { level: "warning", reason: "active medium episode" };
+  }
+  if (Number.isFinite(value)) {
+    if (layer === "gas_ratio" && value < AIR_WARN_BELOW) {
+      return { level: "warning", reason: `below ${AIR_WARN_BELOW.toFixed(2)}` };
+    }
+    if (layer === "noise_idx" && value > NOISE_WARN_ABOVE) {
+      return { level: "warning", reason: `above ${NOISE_WARN_ABOVE} dB` };
+    }
+  }
+  return { level: "ok", reason: "within range" };
+}
+
+function statusForReading(reading, nowMs = referenceTime()) {
+  const latestLive = state.latestLiveReadings.get(reading.node_id);
+  return nodeStatus(
+    latestLive
+      ? { ...reading, liveReceivedAtMs: latestLive.liveReceivedAtMs }
+      : reading,
+    state.events,
+    state.layer,
+    nowMs,
+  );
+}
+
+function statusLabel(level) {
+  return level === "fault" ? "Fault"
+    : level === "offline" ? "Offline"
+      : level === "warning" ? "Warning" : "OK";
 }
 
 function displayLayer() {
@@ -570,11 +650,46 @@ function fixedPinSvg() {
   return svg;
 }
 
+function roundedKitePath(centerX, centerY, side, cornerRadius) {
+  const cornerDistance = side / Math.SQRT2;
+  const vertices = [
+    { x: centerX, y: centerY - cornerDistance },
+    { x: centerX + cornerDistance, y: centerY },
+    { x: centerX, y: centerY + cornerDistance },
+    { x: centerX - cornerDistance, y: centerY },
+  ];
+  const pointAlong = (vertex, neighbor) => {
+    const length = Math.hypot(neighbor.x - vertex.x, neighbor.y - vertex.y);
+    return {
+      x: vertex.x + ((neighbor.x - vertex.x) / length) * cornerRadius,
+      y: vertex.y + ((neighbor.y - vertex.y) / length) * cornerRadius,
+    };
+  };
+  const formatPoint = ({ x, y }) => `${x.toFixed(2)} ${y.toFixed(2)}`;
+  const commands = [];
+  for (let index = 0; index < vertices.length; index += 1) {
+    const vertex = vertices[index];
+    const previous = vertices[(index + vertices.length - 1) % vertices.length];
+    const next = vertices[(index + 1) % vertices.length];
+    const incoming = pointAlong(vertex, previous);
+    const outgoing = pointAlong(vertex, next);
+    commands.push(
+      `${index === 0 ? "M" : "L"} ${formatPoint(incoming)}`,
+      `A ${cornerRadius} ${cornerRadius} 0 0 1 ${formatPoint(outgoing)}`,
+    );
+  }
+  return `${commands.join(" ")} Z`;
+}
+
 function mobilePinSvg() {
   const { width, height } = MARKER_DIMENSIONS.mobile;
+  const centerX = width / 2;
+  const cornerRadius = 11;
+  const shellRadius = 36 / Math.SQRT2 - cornerRadius * (Math.SQRT2 - 1);
+  const centerY = height - shellRadius;
   const svg = createSvgElement("svg", {
     class: "marker-svg marker-svg-mobile",
-    viewBox: "0 0 40 48",
+    viewBox: `0 0 ${width} ${height}`,
     width,
     height,
     preserveAspectRatio: "xMidYMid meet",
@@ -584,22 +699,22 @@ function mobilePinSvg() {
   svg.append(
     createSvgElement("path", {
       class: "marker-pin-shape",
-      d: "M 20 1.5 L 34 13 Q 38 17 35 21.5 L 22.2 44.8 Q 20 48 17.8 44.8 L 5 21.5 Q 2 17 6 13 Z",
+      d: roundedKitePath(centerX, centerY, 36, cornerRadius),
     }),
     createSvgElement("path", {
       class: "marker-pin-rim",
-      d: "M 8.4 12.5 L 17.2 4.6 M 31.6 12.5 L 22.8 4.6",
+      d: `M ${(centerX - 10).toFixed(2)} ${(centerY - 16).toFixed(2)} L ${(centerX - 4).toFixed(2)} ${(centerY - 21).toFixed(2)} M ${(centerX + 10).toFixed(2)} ${(centerY - 16).toFixed(2)} L ${(centerX + 4).toFixed(2)} ${(centerY - 21).toFixed(2)}`,
     }),
     createSvgElement("path", {
       class: "marker-motion-wing",
-      d: "M 3.8 27 C -0.4 23 -0.4 17 3.8 12.5",
+      d: `M 2 ${centerY + 8} C -1.5 ${centerY + 4} -1.5 ${centerY - 4} 2 ${centerY - 8}`,
     }),
     createSvgElement("path", {
       class: "marker-motion-wing",
-      d: "M 36.2 27 C 40.4 23 40.4 17 36.2 12.5",
+      d: `M ${width - 2} ${centerY + 8} C ${width + 1.5} ${centerY + 4} ${width + 1.5} ${centerY - 4} ${width - 2} ${centerY - 8}`,
     }),
   );
-  appendMarkerGauge(svg, 20, 19, 12, 19);
+  appendMarkerGauge(svg, centerX, centerY, 12, centerY);
   return svg;
 }
 
@@ -617,31 +732,36 @@ function realPinSvg() {
   svg.append(
     createSvgElement("path", {
       class: "marker-pin-shape",
-      d: "M 24 2 L 39 8 L 46 22 L 43 36 L 24 54 L 5 36 L 2 22 L 9 8 Z",
+      d: "M 24 2 L 39 8 L 46 22 L 43 36 L 24 56 L 5 36 L 2 22 L 9 8 Z",
     }),
     createSvgElement("path", {
       class: "marker-pin-bezel",
-      d: "M 24 6 L 37 11 L 42 23 L 39 34 L 24 49 L 9 34 L 6 23 L 11 11 Z",
+      d: "M 24 7.22 L 42 17.61 L 42 38.39 L 24 48.78 L 6 38.39 L 6 17.61 Z",
     }),
     createSvgElement("path", {
       class: "marker-pin-rim",
       d: "M 12 13 L 22 8 Q 24 7 26 8 L 36 13",
     }),
   );
-  appendMarkerGauge(svg, 24, 26, 13.5, 26);
+  appendMarkerGauge(svg, 24, 28, 12, 28);
   svg.append(createSvgElement("circle", {
     class: "marker-crown",
     cx: 24,
-    cy: 7,
+    cy: 4,
     r: 2.6,
   }));
   return svg;
 }
 
+function markerSvgForType(type) {
+  if (type === "mobile") return mobilePinSvg();
+  if (type === "real") return realPinSvg();
+  return fixedPinSvg();
+}
+
 function markerContent(reading) {
   const root = document.createElement("div");
   root.className = "telemetry-marker";
-  root.append(fixedPinSvg(), mobilePinSvg(), realPinSvg());
   const id = document.createElement("span");
   id.className = "marker-id";
   id.setAttribute("aria-hidden", "true");
@@ -652,39 +772,35 @@ function markerContent(reading) {
 }
 
 function updateMarkerContent(content, reading) {
-  const age = referenceTime() - Date.parse(reading.ts);
-  const offline = Number.isFinite(age) && age > OFFLINE_AFTER_MS;
-  const isFault = Boolean(reading.is_fault) || reading.severity === "high";
-  const reference = referenceTime();
-  const activeAlert = state.events.some((event) => {
-    if (event.node_id !== reading.node_id) return false;
-    const start = Date.parse(event.start_ts || eventTime(event));
-    const end = Date.parse(event.end_ts || eventTime(event));
-    return Number.isFinite(start) && Number.isFinite(end)
-      && start <= reference && end <= reference
-      && reference - end <= ACTIVE_EVENT_WINDOW_MS;
-  });
-  const status = isFault ? "fault"
-    : offline ? "offline"
-      : activeAlert ? "fault"
-        : anomalyOf(reading) ? "warning" : "ok";
+  const status = statusForReading(reading);
   const type = reading.sim === false ? "real" : reading.mode === "mobile" ? "mobile" : "fixed";
   const selected = state.activePopup && state.activePopup.nodeId === reading.node_id;
-  content.className = `telemetry-marker marker-${type} status-${status}${isFault || activeAlert ? " faulty" : ""}${selected ? " marker-selected" : ""}`;
-  content.title = `${reading.node_id} · ${state.layer === "gas_ratio" ? "Air" : "Noise"} ${formatValue(reading[state.layer], state.layer === "gas_ratio" ? 2 : 1)}`;
+  content.className = `telemetry-marker marker-${type} status-${status.level}${selected ? " marker-selected" : ""}`;
+  content.dataset.markerType = type;
+  content.dataset.status = status.level;
+  content.dataset.reason = status.reason;
+  const label = `${reading.node_id} · ${statusLabel(status.level)} · ${state.layer === "gas_ratio" ? "Air" : "Noise"} ${formatValue(reading[state.layer], state.layer === "gas_ratio" ? 2 : 1)} (${status.reason})`;
+  content.title = label;
+  content.setAttribute("aria-label", label);
+  let svg = content.querySelector(".marker-svg");
+  if (!svg || !svg.classList.contains(`marker-svg-${type}`)) {
+    const nextSvg = markerSvgForType(type);
+    if (svg) svg.replaceWith(nextSvg);
+    else content.insertBefore(nextSvg, content.firstChild);
+    svg = nextSvg;
+  }
   const value = formatValue(reading[state.layer], state.layer === "gas_ratio" ? 2 : 1);
-  content.querySelectorAll(".marker-value").forEach((label) => {
-    label.textContent = value;
-  });
+  const valueLabel = svg.querySelector(".marker-value");
+  valueLabel.textContent = value;
+  valueLabel.classList.toggle("marker-value-compact", value.length >= 5);
   const anchor = HEATMAP_ANCHORS[state.layer];
   const readingValue = Number(reading[state.layer]);
   const fraction = Number.isFinite(readingValue)
     ? Math.max(0, Math.min(1, (readingValue - anchor.min) / (anchor.max - anchor.min)))
     : 0;
-  content.querySelectorAll(".marker-gauge-arc").forEach((arc) => {
-    const length = Number(arc.dataset.gaugeLength);
-    arc.setAttribute("stroke-dashoffset", (length * (1 - fraction)).toFixed(2));
-  });
+  const arc = svg.querySelector(".marker-gauge-arc");
+  const length = Number(arc.dataset.gaugeLength);
+  arc.setAttribute("stroke-dashoffset", (length * (1 - fraction)).toFixed(2));
 }
 
 function sparkline(reading) {
@@ -722,21 +838,17 @@ function infoContent(reading, source = "reading") {
   card.className = "info-card";
   const title = document.createElement("div");
   title.className = "info-card-title";
-  const age = referenceTime() - Date.parse(reading.ts);
-  const isFault = Boolean(reading.is_fault) || reading.severity === "high";
-  const statusKind = isFault ? "fault"
-    : Number.isFinite(age) && age > OFFLINE_AFTER_MS ? "offline"
-      : anomalyOf(reading) ? "warning" : "ok";
-  const statusLabel = statusKind === "fault" ? "Fault"
-    : statusKind === "offline" ? "Offline"
-      : statusKind === "warning" ? "Warning" : "OK";
+  const nodeState = statusForReading(reading);
   const heading = document.createElement("div");
   heading.className = "info-card-heading";
   const nodeLabel = document.createElement("strong");
   nodeLabel.textContent = reading.node_id;
   const status = document.createElement("span");
-  status.className = `info-card-status status-${statusKind}`;
-  status.textContent = statusLabel;
+  status.className = `info-card-status status-${nodeState.level}`;
+  status.textContent = statusLabel(nodeState.level);
+  status.title = nodeState.reason;
+  status.dataset.status = nodeState.level;
+  status.dataset.reason = nodeState.reason;
   heading.append(nodeLabel, status);
   const closeButton = document.createElement("button");
   closeButton.type = "button";
@@ -1011,7 +1123,7 @@ function updateMarkers(readings, animateMobile = false) {
       const selected = state.activePopup && state.activePopup.nodeId === reading.node_id;
       marker.zIndex = selected || marker.content.matches(":hover") ? 1000 : 1;
     }
-    marker.title = `${reading.node_id}${anomalyOf(reading) ? " · Alert" : ""}`;
+    marker.title = marker.content.title;
   }
   for (const [nodeId, marker] of state.markers) {
     if (!visible.has(nodeId)) {
@@ -1100,6 +1212,10 @@ function removeTrails() {
 }
 
 function updateTrails() {
+  if (!SHOW_NODE_TRAILS) {
+    if (state.trails.length) removeTrails();
+    return;
+  }
   removeTrails();
   const tracks = new Map();
   const cutoff = referenceTime() - TRAIL_WINDOW_MS;
@@ -1348,6 +1464,40 @@ function eventTime(event) {
   return event.start_ts || event.ts || event.end_ts;
 }
 
+function updateAlertBadge(readings, visibleEpisodes, reference) {
+  let faultCount = 0;
+  let warningCount = 0;
+  for (const reading of readings) {
+    const level = statusForReading(reading, reference).level;
+    if (level === "fault") faultCount += 1;
+    else if (level === "warning") warningCount += 1;
+  }
+  const activeCount = faultCount + warningCount;
+  $("#header-event-count").textContent = String(activeCount);
+  $("#header-event-count").classList.toggle("has-active", activeCount > 0);
+  const alertLabel = activeCount === 1 ? "active alert" : "active alerts";
+  const alertSummary = `${activeCount} ${alertLabel} (${faultCount} fault, ${warningCount} warning) · ${visibleEpisodes.length} events in 24 h`;
+  $("#events-toggle").title = alertSummary;
+  $("#events-toggle").setAttribute("aria-label", alertSummary);
+  $("#event-count").textContent = `${visibleEpisodes.length} total (24 h)`;
+}
+
+function refreshNodeStatuses() {
+  const reference = referenceTime();
+  const readings = currentReadings();
+  for (const reading of readings) {
+    const marker = state.markers.get(reading.node_id);
+    if (!marker) continue;
+    updateMarkerContent(marker.content, reading);
+    marker.title = marker.content.title;
+  }
+  const visibleEpisodes = state.events.filter((event) => (
+    nodeSelected(event.node_id, event)
+    && Date.parse(event.start_ts || eventTime(event)) <= reference
+  ));
+  updateAlertBadge(readings, visibleEpisodes, reference);
+}
+
 function renderLog() {
   const list = $("#log-list");
   const previousScrollTop = list.scrollTop;
@@ -1355,19 +1505,7 @@ function renderLog() {
   const visibleEpisodes = state.events.filter((event) => (
     nodeSelected(event.node_id, event) && Date.parse(event.start_ts || eventTime(event)) <= reference
   ));
-  const activeCount = visibleEpisodes.filter((event) => {
-    const start = Date.parse(event.start_ts || eventTime(event));
-    const end = Date.parse(event.end_ts || eventTime(event));
-    return Number.isFinite(start) && Number.isFinite(end)
-      && start <= reference && end <= reference
-      && reference - end <= ACTIVE_EVENT_WINDOW_MS;
-  }).length;
-  $("#header-event-count").textContent = String(activeCount);
-  $("#header-event-count").classList.toggle("has-active", activeCount > 0);
-  const alertSummary = `${activeCount} active alerts · ${visibleEpisodes.length} events in 24 h`;
-  $("#events-toggle").title = alertSummary;
-  $("#events-toggle").setAttribute("aria-label", alertSummary);
-  $("#event-count").textContent = `${visibleEpisodes.length} total (24 h)`;
+  updateAlertBadge(currentReadings(), visibleEpisodes, reference);
   const events = [...state.events]
     .filter((event) => Date.parse(event.start_ts || eventTime(event)) <= reference)
     .filter((event) => nodeSelected(event.node_id, event))
@@ -1383,7 +1521,7 @@ function renderLog() {
     empty.textContent = "No events in this range";
     list.append(empty);
     list.scrollTop = previousScrollTop;
-    renderEventTicks();
+    renderTimelineLanes();
     return;
   }
   const groups = new Map();
@@ -1431,25 +1569,210 @@ function renderLog() {
   }
   list.style.contentVisibility = events.length > 30 ? "auto" : "visible";
   list.scrollTop = previousScrollTop;
-  renderEventTicks();
+  renderTimelineLanes();
 }
 
-function renderEventTicks() {
-  const ticks = $("#event-ticks");
-  if (!ticks || !Number.isFinite(state.historyStart) || !Number.isFinite(state.historyEnd)) return;
-  ticks.replaceChildren();
-  const span = state.historyEnd - state.historyStart;
-  if (span <= 0) return;
+function renderTimelineLanes() {
+  renderEventLane();
+  renderDataCoverage();
+}
+
+function renderEventLane() {
+  const lane = $("#event-lane");
+  if (!lane || !state.eventLaneDirty) return;
+  state.eventLaneDirty = false;
+  lane.replaceChildren();
+  if (!Number.isFinite(state.historyStart) || !Number.isFinite(state.historyEnd)) return;
+
+  const buckets = Array.from({ length: TIMELINE_BUCKET_COUNT }, () => []);
+  const selectedNodes = new Map();
   for (const event of state.events) {
-    if (!nodeSelected(event.node_id, event)) continue;
     const timestamp = Date.parse(event.start_ts || eventTime(event));
-    if (!Number.isFinite(timestamp) || timestamp < state.historyStart || timestamp > state.historyEnd) continue;
-    const tick = document.createElement("span");
-    tick.className = `event-tick severity-${event.severity || "info"}`;
-    tick.style.left = `${((timestamp - state.historyStart) / span) * 100}%`;
-    tick.title = `${event.event_label || "Event"} · ${formatTime(timestamp)}`;
-    ticks.append(tick);
+    if (!selectedNodes.has(event.node_id)) {
+      selectedNodes.set(event.node_id, nodeSelected(event.node_id, event));
+    }
+    if (
+      !selectedNodes.get(event.node_id)
+      || !Number.isFinite(timestamp)
+      || timestamp < state.historyStart
+      || timestamp > state.historyEnd
+    ) continue;
+    const index = Math.min(
+      TIMELINE_BUCKET_COUNT - 1,
+      Math.floor((timestamp - state.historyStart) / TIMELINE_BUCKET_MS),
+    );
+    buckets[index].push(event);
   }
+
+  const maxCount = Math.max(1, ...buckets.map((events) => events.length));
+  const laneHeight = lane.clientHeight || 14;
+  for (const [index, events] of buckets.entries()) {
+    if (!events.length) continue;
+    const start = state.historyStart + index * TIMELINE_BUCKET_MS;
+    const end = Math.min(state.historyEnd, start + TIMELINE_BUCKET_MS);
+    const severity = events.some((event) => event.severity === "high")
+      ? "high"
+      : events.some((event) => event.severity === "medium") ? "medium" : "low";
+    const bucket = { start, end, severity, events };
+    const timeRange = `${BAKU_CLOCK_TIME.format(new Date(start))}–${BAKU_CLOCK_TIME.format(new Date(end))} GMT+4`;
+    const episodeWord = events.length === 1 ? "episode" : "episodes";
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `event-bucket severity-${severity}`;
+    button.style.gridColumn = `${index + 1} / span 1`;
+    button.style.height = `${laneHeight * Math.max(0.28, Math.sqrt(events.length / maxCount))}px`;
+    button.dataset.bucketIndex = String(index);
+    button.dataset.count = String(events.length);
+    button.dataset.worstSeverity = severity;
+    button.setAttribute(
+      "aria-label",
+      `${timeRange}, ${events.length} ${episodeWord}, worst severity ${severity}`,
+    );
+    button.addEventListener("mouseenter", () => showEventBucketTooltip(bucket, button));
+    button.addEventListener("mouseleave", () => {
+      if (document.activeElement !== button) hideTimelineTooltip();
+    });
+    button.addEventListener("focus", () => showEventBucketTooltip(bucket, button));
+    button.addEventListener("blur", () => {
+      if (!lane.contains(document.activeElement)) hideTimelineTooltip();
+    });
+    button.addEventListener("click", () => selectReplayBucket(bucket));
+    button.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        hideTimelineTooltip();
+        return;
+      }
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      const buttons = [...lane.querySelectorAll(".event-bucket")];
+      const currentIndex = buttons.indexOf(button);
+      const step = event.key === "ArrowRight" ? 1 : -1;
+      const next = buttons[currentIndex + step];
+      if (!next) return;
+      event.preventDefault();
+      next.focus({ preventScroll: true });
+    });
+    lane.append(button);
+  }
+}
+
+function renderDataCoverage() {
+  const track = $("#timeline-coverage");
+  if (!track || !state.coverageDirty) return;
+  state.coverageDirty = false;
+  const coverage = Array(TIMELINE_BUCKET_COUNT).fill(false);
+  const span = state.historyEnd - state.historyStart;
+  if (Number.isFinite(state.historyStart) && Number.isFinite(state.historyEnd) && span > 0) {
+    const selectedNodeIds = new Set(currentReadings().map((reading) => reading.node_id));
+    const markReading = (reading, isLive = false) => {
+      if (!selectedNodeIds.has(reading.node_id)) return;
+      const timestamp = Date.parse(reading.ts);
+      if (!Number.isFinite(timestamp) || timestamp < state.historyStart) return;
+      let index;
+      if (timestamp > state.historyEnd) {
+        if (!isLive || Date.now() - (reading.liveReceivedAtMs || 0) > OFFLINE_AFTER_MS) return;
+        index = TIMELINE_BUCKET_COUNT - 1;
+      } else {
+        index = Math.min(
+          TIMELINE_BUCKET_COUNT - 1,
+          Math.floor((timestamp - state.historyStart) / TIMELINE_BUCKET_MS),
+        );
+      }
+      coverage[index] = true;
+    };
+    state.readings.forEach(markReading);
+    state.latestLiveReadings.forEach((reading) => markReading(reading, true));
+  }
+  state.timelineCoverage = coverage;
+  track.replaceChildren();
+  const fragment = document.createDocumentFragment();
+  coverage.forEach((hasData, index) => {
+    const segment = document.createElement("span");
+    segment.className = `coverage-bucket ${hasData ? "has-data" : "no-data"}`;
+    segment.style.gridColumn = `${index + 1} / span 1`;
+    fragment.append(segment);
+  });
+  track.append(fragment);
+}
+
+function showEventBucketTooltip(bucket, anchor) {
+  const counts = new Map();
+  for (const event of bucket.events) {
+    const label = event.event_label || "Environmental alert";
+    counts.set(label, (counts.get(label) || 0) + 1);
+  }
+  const sortedLabels = [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+  const labels = sortedLabels
+    .slice(0, 3)
+    .map(([label, count]) => `${label} x${count}`)
+    .join(", ");
+  const otherCount = sortedLabels.slice(3).reduce((total, [, count]) => total + count, 0);
+  const labelSummary = `${labels}${otherCount ? `, +${otherCount} other` : ""}`;
+  const nodes = [...new Set(bucket.events.map((event) => event.node_id))].sort().join(", ");
+  const range = `${BAKU_CLOCK_TIME.format(new Date(bucket.start))}–${BAKU_CLOCK_TIME.format(new Date(bucket.end))} GMT+4`;
+  const tooltip = $("#timeline-tooltip");
+  tooltip.textContent = `${range} · ${bucket.events.length} ${bucket.events.length === 1 ? "episode" : "episodes"} · worst ${bucket.severity}\n${labelSummary}\nNodes: ${nodes}`;
+  tooltip.classList.add("is-visible");
+  const bounds = anchor.getBoundingClientRect();
+  positionTimelineTooltip(bounds.left + bounds.width / 2);
+}
+
+function hideTimelineTooltip() {
+  $("#timeline-tooltip").classList.remove("is-visible");
+}
+
+function showTimelineTimeTooltip(time, anchorX = null) {
+  const span = state.historyEnd - state.historyStart;
+  const bucket = Number.isFinite(span) && span > 0
+    ? Math.min(TIMELINE_BUCKET_COUNT - 1, Math.floor((time - state.historyStart) / TIMELINE_BUCKET_MS))
+    : -1;
+  const hasData = bucket >= 0 && state.timelineCoverage[bucket];
+  const tooltip = $("#timeline-tooltip");
+  tooltip.textContent = `${BAKU_REPLAY_TIME.format(new Date(time))}${hasData ? "" : " · No data"}`;
+  tooltip.classList.add("is-visible");
+  if (!Number.isFinite(anchorX)) {
+    const slider = $("#history-slider");
+    const bounds = slider.getBoundingClientRect();
+    const fraction = Math.max(0, Math.min(1, Number(slider.value) / Number(slider.max)));
+    anchorX = bounds.left + bounds.width * fraction;
+  }
+  positionTimelineTooltip(anchorX);
+}
+
+function positionTimelineTooltip(anchorX) {
+  const tooltip = $("#timeline-tooltip");
+  tooltip.style.left = "";
+  tooltip.style.right = "";
+  const parent = tooltip.offsetParent;
+  const parentBounds = parent.getBoundingClientRect();
+  const tooltipWidth = tooltip.getBoundingClientRect().width;
+  const padding = 8;
+  const parentLeft = parentBounds.left + parent.clientLeft;
+  const maxLeft = Math.max(padding, parent.clientWidth - tooltipWidth - padding);
+  const desiredLeft = anchorX - parentLeft - tooltipWidth / 2;
+  tooltip.style.left = `${Math.max(padding, Math.min(maxLeft, desiredLeft))}px`;
+}
+
+function timelineTimeAtClientX(clientX) {
+  if (!Number.isFinite(state.historyStart) || !Number.isFinite(state.historyEnd)) return null;
+  const track = $(".timeline-track");
+  const bounds = track.getBoundingClientRect();
+  const usableWidth = Math.max(1, bounds.width - 2 * TIMELINE_THUMB_INSET_PX);
+  const fraction = Math.max(
+    0,
+    Math.min(1, (clientX - bounds.left - TIMELINE_THUMB_INSET_PX) / usableWidth),
+  );
+  return state.historyStart + fraction * (state.historyEnd - state.historyStart);
+}
+
+function selectReplayBucket(bucket) {
+  const slider = $("#history-slider");
+  const time = bucket.start + (bucket.end - bucket.start) / 2;
+  const span = state.historyEnd - state.historyStart;
+  if (!Number.isFinite(span) || span <= 0) return;
+  stopPlayback();
+  slider.value = String(((time - state.historyStart) / span) * Number(slider.max));
+  setSelectedTime(time);
 }
 
 function focusEvent(event) {
@@ -1501,17 +1824,23 @@ function mergeReading(reading) {
   const bucket = Math.floor(timestamp / 60000) * 60000;
   const bucketTime = new Date(bucket).toISOString().replace(/\.\d{3}Z$/, "Z");
   const index = state.readings.findIndex((item) => item.node_id === reading.node_id && item.ts === bucketTime);
-  const normalized = {
+  const liveReading = {
     ...reading,
     ...(state.locationSources.has(reading.node_id)
       ? { location_source: state.locationSources.get(reading.node_id) }
       : {}),
+    liveReceivedAtMs: Date.now(),
+  };
+  const normalized = {
+    ...liveReading,
     ts: bucketTime,
   };
-  state.latestLiveReadings.set(reading.node_id, normalized);
+  state.latestLiveReadings.set(reading.node_id, liveReading);
   if (index >= 0) state.readings[index] = { ...state.readings[index], ...normalized };
   else state.readings.push(normalized);
   state.readings = state.readings.filter((item) => Date.parse(item.ts) >= Date.now() - 24 * 60 * 60 * 1000);
+  state.coverageDirty = true;
+  renderDataCoverage();
 }
 
 function upsertLiveEvent(packet) {
@@ -1534,6 +1863,7 @@ function upsertLiveEvent(packet) {
     });
   }
   state.events = state.events.slice(0, 200);
+  state.eventLaneDirty = true;
   renderLog();
 }
 
@@ -1705,6 +2035,8 @@ function updateNodeFilter() {
         : selected.map((option) => option.summary).join(" + ");
   $("#node-filter-label").textContent = summary;
   $("#node-filter").setAttribute("aria-label", `Filter nodes: ${summary}`);
+  state.eventLaneDirty = true;
+  state.coverageDirty = true;
   syncNodeOptions();
   renderMapData();
   renderLog();
@@ -1874,11 +2206,15 @@ function setupControls() {
     stopPlayback();
     const value = Number(event.target.value);
     const time = value >= Number(event.target.max) ? Date.now() : selectedTimeForSlider(value);
-    $("#timeline-tooltip").textContent = BAKU_REPLAY_TIME.format(new Date(time));
-    $("#timeline-tooltip").classList.add("is-visible");
+    showTimelineTimeTooltip(time);
     setSelectedTime(value >= Number(event.target.max) ? null : selectedTimeForSlider(value));
   });
-  $("#history-slider").addEventListener("change", () => $("#timeline-tooltip").classList.remove("is-visible"));
+  $("#history-slider").addEventListener("change", hideTimelineTooltip);
+  $(".timeline-track").addEventListener("pointermove", (event) => {
+    const time = timelineTimeAtClientX(event.clientX);
+    if (time !== null) showTimelineTimeTooltip(time, event.clientX);
+  });
+  $(".timeline-track").addEventListener("pointerleave", hideTimelineTooltip);
   $("#playback-speed").addEventListener("change", (event) => {
     state.playbackSpeed = Number(event.target.value);
     if (state.playbackTimer) {
@@ -1924,17 +2260,22 @@ async function loadHistory() {
   const history = await response.json();
   state.historyStart = Date.parse(history.start_ts);
   state.historyEnd = Date.parse(history.end_ts);
+  state.eventLaneDirty = true;
+  state.coverageDirty = true;
   const historyReadings = Array.isArray(history.readings)
     ? [...history.readings]
     : [];
   for (const liveReading of state.latestLiveReadings.values()) {
     const liveTimestamp = Date.parse(liveReading.ts);
     if (liveTimestamp < state.historyStart || liveTimestamp > state.historyEnd) continue;
+    const bucket = Math.floor(liveTimestamp / 60000) * 60000;
+    const bucketTime = new Date(bucket).toISOString().replace(/\.\d{3}Z$/, "Z");
+    const bucketedLiveReading = { ...liveReading, ts: bucketTime };
     const existing = historyReadings.findIndex(
-      (reading) => reading.node_id === liveReading.node_id && reading.ts === liveReading.ts,
+      (reading) => reading.node_id === liveReading.node_id && reading.ts === bucketTime,
     );
-    if (existing >= 0) historyReadings[existing] = liveReading;
-    else historyReadings.push(liveReading);
+    if (existing >= 0) historyReadings[existing] = bucketedLiveReading;
+    else historyReadings.push(bucketedLiveReading);
   }
   state.readings = historyReadings
     .map((reading) => ({
@@ -1968,7 +2309,10 @@ async function loadHistory() {
 
 async function initialize() {
   setupControls();
-  state.statusTimer = window.setInterval(setConnectionStatus, 1000);
+  state.statusTimer = window.setInterval(() => {
+    setConnectionStatus();
+    refreshNodeStatuses();
+  }, 1000);
   setConnectionStatus();
   startMapRevealDeadline();
   try {

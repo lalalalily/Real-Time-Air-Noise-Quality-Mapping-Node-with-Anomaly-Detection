@@ -1010,7 +1010,7 @@ def test_static_html_and_javascript_are_served_without_cache(path):
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-cache"
     if path == "/":
-        assert "/app.js?v=20261219.30" in response.text
+        assert "/app.js?v=20261219.34" in response.text
     else:
         assert "40.3765" in response.text
         assert "40.5897" not in response.text

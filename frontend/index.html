@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="">
     <title>Air &amp; Noise Monitor</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 24 24%22%3E%3Cpath fill=%22%23187b68%22 d=%22M3 13h4l2-7 4 12 2-7h5v2h-4l-3 7-4-12-2 7H3z%22/%3E%3C/svg%3E">
     <link rel="preconnect" href="https://maps.googleapis.com">
     <link rel="dns-prefetch" href="//maps.googleapis.com">
     <link rel="preconnect" href="https://maps.gstatic.com" crossorigin>
@@ -18,7 +19,7 @@
         window.__anmConfigError = error;
       });
     </script>
-    <link rel="stylesheet" href="/styles.css?v=20261219.24">
+    <link rel="stylesheet" href="/styles.css?v=20261219.28">
     <script>
       (() => {
         const stored = localStorage.getItem("anm-theme");
@@ -158,16 +159,18 @@
               <div class="timeline-main">
                 <div class="timeline-title">24-hour Replay</div>
                 <div class="timeline-labels">
-                  <span>24 hours ago</span>
                   <span class="timeline-current" id="timeline-current">Loading history…</span>
-                  <span>Now</span>
                 </div>
+                <div class="event-lane" id="event-lane" role="group" aria-label="24-hour event episodes"></div>
                 <div class="timeline-track">
+                  <div class="timeline-coverage" id="timeline-coverage" aria-hidden="true"></div>
                   <input id="history-slider" type="range" min="0" max="1440" step="any" value="1440" aria-label="Browse last 24 hours">
-                  <div class="event-ticks" id="event-ticks" aria-hidden="true"></div>
                 </div>
-                <span class="timeline-tooltip" id="timeline-tooltip" role="status"></span>
+                <div class="timeline-axis" aria-hidden="true">
+                  <span>-24h</span><span>-18h</span><span>-12h</span><span>-6h</span><span>Now</span>
+                </div>
               </div>
+              <span class="timeline-tooltip" id="timeline-tooltip" role="status"></span>
               <select class="playback-speed" id="playback-speed" aria-label="Replay speed">
                 <option value="1">1×</option><option value="2">2×</option><option value="8">8×</option>
               </select>
@@ -198,6 +201,6 @@
         </aside>
       </section>
     </main>
-    <script src="/app.js?v=20261219.30" defer></script>
+    <script src="/app.js?v=20261219.34" defer></script>
   </body>
 </html>
