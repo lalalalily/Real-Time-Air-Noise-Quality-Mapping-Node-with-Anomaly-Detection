@@ -440,12 +440,13 @@ select {
 .node-option-divider { height: 1px; margin: 3px 4px; background: var(--border); }
 .status-pill {
   display: inline-flex;
-  width: 174px;
+  width: max-content;
+  max-width: 220px;
   min-height: 38px;
-  flex: 0 0 174px;
+  flex: 0 0 auto;
   align-items: center;
   gap: 8px;
-  padding: 7px 10px;
+  padding: 7px 9px;
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: 999px;
@@ -459,10 +460,18 @@ select {
 
 .status-copy { overflow: hidden; text-overflow: ellipsis; }
 .status-dot { width: 8px; height: 8px; flex: 0 0 auto; border-radius: 50%; background: var(--text-muted); }
-.status-pill.live { border-color: var(--ok); background: var(--ok-surface); color: var(--ok); }
+.status-pill.live {
+  border-color: var(--ok);
+  background: var(--ok-surface);
+  color: var(--ok);
+}
 .status-pill.live .status-dot { background: var(--ok); }
+.status-pill.waiting { border-color: var(--border); background: var(--surface-2); color: var(--text-muted); }
+.status-pill.waiting .status-dot { background: var(--text-muted); }
 .status-pill.idle { border-color: var(--warn); background: var(--warn-surface); color: var(--warn); }
 .status-pill.idle .status-dot { background: var(--warn); }
+.status-pill.offline { border-color: var(--offline); background: var(--fault-surface); color: var(--offline); }
+.status-pill.offline .status-dot { background: var(--offline); }
 .status-pill.disconnected { border-color: var(--offline); background: var(--fault-surface); color: var(--offline); }
 .status-pill.disconnected .status-dot { background: var(--offline); }
 .status-pill.connecting { color: var(--text-muted); }
@@ -847,6 +856,7 @@ select {
 .status-ok { --pin-status: var(--pin-ok); }
 .status-warning { --pin-status: var(--pin-warning); }
 .status-fault { --pin-status: var(--pin-fault); }
+.status-idle { --pin-status: var(--text-muted); opacity: .62; }
 .status-offline { --pin-status: var(--marker-offline-ring); --pin-core: var(--pin-offline-fill); --pin-text: var(--pin-offline-text); }
 .status-offline .marker-pin-shape { stroke: var(--marker-offline-ring); }
 .status-offline .marker-gauge-track { stroke: var(--marker-offline-ring); opacity: .55; }
@@ -899,6 +909,7 @@ select {
 .info-card-status.status-ok { border-color: var(--ok); background: var(--ok-surface); color: var(--ok); }
 .info-card-status.status-warning { border-color: var(--warn); background: var(--warn-surface); color: var(--warn); }
 .info-card-status.status-fault { border-color: var(--fault); background: var(--fault-surface); color: var(--fault); }
+.info-card-status.status-idle { border-color: var(--text-muted); background: var(--surface-2); color: var(--text-muted); }
 .info-card-status.status-offline { border-color: var(--marker-offline-ring); background: var(--marker-offline-bg); color: var(--marker-offline-text); }
 .info-card-close { display: grid; width: 28px; height: 28px; flex: 0 0 28px; place-items: center; padding: 0; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); color: var(--text); font-size: 24px; font-weight: 500; line-height: 1; }
 .info-card-close:hover { background: var(--border); }
@@ -952,7 +963,7 @@ select {
   .kpis { height: 36px; }
   .kpi { padding-right: 9px; padding-left: 9px; }
   .header-actions { gap: 5px; }
-  .status-pill { width: 164px; flex-basis: 164px; }
+  .status-pill { width: max-content; flex-basis: auto; }
 }
 
 @media (max-width: 980px) {

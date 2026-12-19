@@ -165,6 +165,7 @@ Before applying this precedence, at least one detector layer (`L0`–`L5`) must 
 - Mount `app.mount("/", StaticFiles(directory="frontend", html=True), name="frontend")` **last** so API routes (`/api/health`, `/api/config`, `/api/history`, `/ws`) are never shadowed.
 - `GET /api/config`: Returns `{"google_maps_api_key": ..., "map_id": ...}` from `.env` (never hardcode keys in HTML/JS).
 - `GET /api/history`: Returns UTC time-bucketed telemetry for the 24-hour replay slider.
+- `GET /api/nodes`: Returns in-memory per-node `last_seen_ts`, `age_s`, and `status`; status is `live` through 10 seconds, `idle` after 10 seconds through 30 seconds, and `offline` after 30 seconds or an offline LWT.
 - MQTT telemetry with missing, empty, null, or `(0, 0)` coordinates uses `DEFAULT_FALLBACK_LAT` / `DEFAULT_FALLBACK_LON` (defaults `40.320071`, `49.827177`) after detector processing; live API packets tag the source as `gps` or `configured_fallback`.
 - **Google Maps JS API:** Load via `google.maps.importLibrary("maps")` and `google.maps.importLibrary("marker")`. Render nodes with `AdvancedMarkerElement`, mobile GPS trails as consecutive two-point `google.maps.Polyline` segments, and the `75 m x 75 m` IDW heatmap (masked beyond `650 m`) as GeoJSON `Polygon` features via `map.data` (do NOT use `HeatmapLayer`).
 

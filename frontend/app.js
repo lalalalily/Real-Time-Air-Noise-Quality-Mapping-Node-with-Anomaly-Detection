@@ -2,8 +2,11 @@
 
 performance.mark("anm:script-start");
 
-const STALE_AFTER_MS = 15000;
-const OFFLINE_AFTER_MS = 60000;
+const OFFLINE_AFTER_MS = 30000;
+const NODE_IDLE_AFTER_MS = 10000;
+const CONNECTION_LIVE_AFTER_MS = 5000;
+const CONNECTION_WAITING_AFTER_MS = 7000;
+const CONNECTION_OFFLINE_AFTER_MS = 15000;
 const ACTIVE_EPISODE_MS = 20000;
 const AIR_WARN_BELOW = 0.80;
 const AIR_FAULT_BELOW = 0.60;
@@ -64,6 +67,7 @@ const state = {
   markerTargets: new Map(),
   mapListeners: [],
   latestLiveReadings: new Map(),
+  nodeStatuses: new Map(),
   locationSources: new Map(),
   initialBoundsFitted: false,
   initialBoundsFitScheduled: false,
@@ -102,6 +106,7 @@ const state = {
   connectionLost: false,
   reconnectTimer: null,
   statusTimer: null,
+  nodeStatusPollTimer: null,
   themeMode: window.__anmThemeMode || "system",
   resolvedTheme: document.documentElement.dataset.theme || "light",
   legendExpanded: true,
@@ -312,26 +317,42 @@ function hideError() {
   $("#error-banner").hidden = true;
 }
 
+function formatElapsedTime(ageMs) {
+  const elapsedMs = Math.max(0, ageMs);
+  if (elapsedMs < 60000) return `${Math.floor(elapsedMs / 1000)}s ago`;
+  if (elapsedMs < 60 * 60 * 1000) return `${Math.round(elapsedMs / 60000)}m ago`;
+  return `${Math.round(elapsedMs / (60 * 60 * 1000))}h ago`;
+}
+
 function setConnectionStatus(disconnected = false) {
   if (disconnected) state.connectionLost = true;
   const pill = $("#connection-status");
   const connected = state.ws && state.ws.readyState === WebSocket.OPEN;
-  pill.classList.remove("live", "idle", "disconnected", "connecting");
+  pill.classList.remove("live", "waiting", "idle", "offline", "disconnected", "connecting");
   if (connected) {
     state.connectionLost = false;
-    const age = state.lastMessageAt === null ? null : Date.now() - state.lastMessageAt;
-    if (age !== null && age <= STALE_AFTER_MS) {
+    const hasTelemetry = state.lastMessageAt !== null;
+    const activityAt = hasTelemetry ? state.lastMessageAt : state.wsConnectedAt;
+    const age = activityAt === null ? null : Date.now() - activityAt;
+    if (hasTelemetry && age <= CONNECTION_LIVE_AFTER_MS) {
       pill.classList.add("live");
-      $("#connection-label").textContent = `Live · Updated ${Math.floor(age / 1000)}s ago`;
-    } else {
-      pill.classList.add("idle");
+      $("#connection-label").textContent = "Live";
+      pill.title = "";
+    } else if (age === null || age <= CONNECTION_WAITING_AFTER_MS) {
+      pill.classList.add("waiting");
       $("#connection-label").textContent = age === null
-        ? "Idle · waiting"
-        : `Idle · ${Math.floor(age / 1000)}s ago`;
+        ? "Waiting · for telemetry"
+        : `Waiting · ${formatElapsedTime(age)}`;
+      pill.title = "";
+    } else if (age < CONNECTION_OFFLINE_AFTER_MS) {
+      pill.classList.add("idle");
+      $("#connection-label").textContent = `Idle · ${formatElapsedTime(age)}`;
+      pill.title = "";
+    } else {
+      pill.classList.add("offline");
+      $("#connection-label").textContent = `Offline · ${formatElapsedTime(age)}`;
+      pill.title = "No telemetry has arrived within 15 seconds.";
     }
-    pill.title = age !== null && age > OFFLINE_AFTER_MS
-      ? "The WebSocket is connected; telemetry has not arrived recently."
-      : "";
     return;
   }
   if (state.connectionLost || (state.ws && state.ws.readyState === WebSocket.CLOSED)) {
@@ -462,12 +483,15 @@ function relativeTime(value) {
 }
 
 function nodeStatus(reading, episodes, layer, nowMs) {
-  const liveTimestamp = Number.isFinite(reading.liveReceivedAtMs)
-    ? reading.liveReceivedAtMs
-    : Date.parse(reading.ts);
-  if (!Number.isFinite(liveTimestamp) || nowMs - liveTimestamp > OFFLINE_AFTER_MS) {
-    return { level: "offline", reason: "no live reading within 60 s" };
-  }
+  const ageMs = Number.isFinite(reading.liveReceivedAtMs)
+    ? nowMs - reading.liveReceivedAtMs
+    : nowMs - Date.parse(reading.ts);
+  const availability = reading.availability
+    || (!Number.isFinite(ageMs) || ageMs > OFFLINE_AFTER_MS
+      ? "offline"
+      : ageMs > NODE_IDLE_AFTER_MS ? "idle" : "live");
+  if (availability === "offline") return { level: "offline", reason: "offline" };
+  if (availability === "idle") return { level: "idle", reason: "no live reading within 10 s" };
 
   const activeEpisodes = episodes.filter((event) => {
     if (event.node_id !== reading.node_id) return false;
@@ -508,10 +532,34 @@ function nodeStatus(reading, episodes, layer, nowMs) {
 
 function statusForReading(reading, nowMs = referenceTime()) {
   const latestLive = state.latestLiveReadings.get(reading.node_id);
+  const polledStatus = state.selectedTime === null
+    ? state.nodeStatuses.get(reading.node_id)
+    : null;
+  const liveReceivedAtMs = state.selectedTime === null
+    ? latestLive && latestLive.liveReceivedAtMs
+    : undefined;
+  const liveIsNewerThanStatus = Number.isFinite(liveReceivedAtMs)
+    && (!polledStatus || liveReceivedAtMs > polledStatus.syncedAtMs);
+  const ageMs = liveIsNewerThanStatus
+    ? nowMs - liveReceivedAtMs
+    : polledStatus
+      ? (polledStatus.age_s * 1000) + (nowMs - polledStatus.syncedAtMs)
+      : null;
+  const availability = liveIsNewerThanStatus
+    ? (!Number.isFinite(ageMs) || ageMs > OFFLINE_AFTER_MS
+      ? "offline"
+      : ageMs > NODE_IDLE_AFTER_MS ? "idle" : "live")
+    : polledStatus
+      ? (polledStatus.status === "offline" || ageMs > OFFLINE_AFTER_MS
+        ? "offline"
+        : ageMs > NODE_IDLE_AFTER_MS ? "idle" : "live")
+      : undefined;
   return nodeStatus(
-    latestLive
-      ? { ...reading, liveReceivedAtMs: latestLive.liveReceivedAtMs }
-      : reading,
+    {
+      ...reading,
+      ...(latestLive ? { liveReceivedAtMs: latestLive.liveReceivedAtMs } : {}),
+      ...(availability ? { availability } : {}),
+    },
     state.events,
     state.layer,
     nowMs,
@@ -521,7 +569,8 @@ function statusForReading(reading, nowMs = referenceTime()) {
 function statusLabel(level) {
   return level === "fault" ? "Fault"
     : level === "offline" ? "Offline"
-      : level === "warning" ? "Warning" : "OK";
+      : level === "idle" ? "Idle"
+        : level === "warning" ? "Warning" : level === "ok" ? "Live" : "Fault";
 }
 
 function displayLayer() {
@@ -771,8 +820,7 @@ function markerContent(reading) {
   return root;
 }
 
-function updateMarkerContent(content, reading) {
-  const status = statusForReading(reading);
+function updateMarkerContent(content, reading, status = statusForReading(reading)) {
   const type = reading.sim === false ? "real" : reading.mode === "mobile" ? "mobile" : "fixed";
   const selected = state.activePopup && state.activePopup.nodeId === reading.node_id;
   content.className = `telemetry-marker marker-${type} status-${status.level}${selected ? " marker-selected" : ""}`;
@@ -833,12 +881,11 @@ function sparkline(reading) {
   return svg;
 }
 
-function infoContent(reading, source = "reading") {
+function infoContent(reading, source = "reading", nodeState = statusForReading(reading)) {
   const card = document.createElement("div");
   card.className = "info-card";
   const title = document.createElement("div");
   title.className = "info-card-title";
-  const nodeState = statusForReading(reading);
   const heading = document.createElement("div");
   heading.className = "info-card-heading";
   const nodeLabel = document.createElement("strong");
@@ -1057,6 +1104,24 @@ function openInfoWindow(reading, marker = state.markers.get(reading.node_id), so
   state.infoWindow.open({ map: state.map, anchor: marker });
 }
 
+function renderNodePresentation(reading, nowMs = referenceTime()) {
+  const status = statusForReading(reading, nowMs);
+  const marker = state.markers.get(reading.node_id);
+  if (marker) {
+    updateMarkerContent(marker.content, reading, status);
+    marker.title = marker.content.title;
+  }
+  if (
+    state.activePopup
+    && state.activePopup.nodeId === reading.node_id
+    && state.activePopup.source === "reading"
+    && state.infoWindow
+  ) {
+    state.activePopup.reading = reading;
+    state.infoWindow.setContent(infoContent(reading, "reading", status));
+  }
+}
+
 function removeMarkerListener(nodeId) {
   const listener = state.markerListeners.get(nodeId);
   if (listener) listener.marker.removeEventListener("gmp-click", listener.handler);
@@ -1104,6 +1169,7 @@ function updateMarkers(readings, animateMobile = false) {
       });
       state.markers.set(reading.node_id, marker);
       state.markerTargets.set(reading.node_id, position);
+      renderNodePresentation(reading);
     } else {
       const previousTarget = state.markerTargets.get(reading.node_id);
       const targetChanged = !previousTarget
@@ -1119,7 +1185,7 @@ function updateMarkers(readings, animateMobile = false) {
         marker.position = position;
       }
       state.markerTargets.set(reading.node_id, position);
-      updateMarkerContent(marker.content, reading);
+      renderNodePresentation(reading);
       const selected = state.activePopup && state.activePopup.nodeId === reading.node_id;
       marker.zIndex = selected || marker.content.matches(":hover") ? 1000 : 1;
     }
@@ -1486,10 +1552,7 @@ function refreshNodeStatuses() {
   const reference = referenceTime();
   const readings = currentReadings();
   for (const reading of readings) {
-    const marker = state.markers.get(reading.node_id);
-    if (!marker) continue;
-    updateMarkerContent(marker.content, reading);
-    marker.title = marker.content.title;
+    renderNodePresentation(reading, reference);
   }
   const visibleEpisodes = state.events.filter((event) => (
     nodeSelected(event.node_id, event)
@@ -1841,6 +1904,23 @@ function mergeReading(reading) {
   state.readings = state.readings.filter((item) => Date.parse(item.ts) >= Date.now() - 24 * 60 * 60 * 1000);
   state.coverageDirty = true;
   renderDataCoverage();
+}
+
+async function syncNodeStatuses() {
+  try {
+    const response = await fetch("/api/nodes", { cache: "no-store" });
+    if (!response.ok) throw new Error(`Node status request failed (HTTP ${response.status}).`);
+    const payload = await response.json();
+    if (!Array.isArray(payload.nodes)) throw new Error("Node status response is malformed.");
+    const syncedAtMs = Date.now();
+    state.nodeStatuses = new Map(payload.nodes.map((node) => [
+      node.node_id,
+      { ...node, syncedAtMs },
+    ]));
+    refreshNodeStatuses();
+  } catch (error) {
+    console.warn("Could not sync node statuses", error);
+  }
 }
 
 function upsertLiveEvent(packet) {
@@ -2313,6 +2393,8 @@ async function initialize() {
     setConnectionStatus();
     refreshNodeStatuses();
   }, 1000);
+  syncNodeStatuses();
+  state.nodeStatusPollTimer = window.setInterval(syncNodeStatuses, 5000);
   setConnectionStatus();
   startMapRevealDeadline();
   try {

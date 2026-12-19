@@ -228,6 +228,73 @@ def test_status_message_requires_aware_timestamp(caplog):
     assert "timezone-aware" in caplog.text
 
 
+def test_node_statuses_follow_live_idle_offline_and_lwt_thresholds(monkeypatch):
+    now = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(main, "last_seen_ts", {
+        "live-node": now - timedelta(seconds=10),
+        "idle-node": now - timedelta(seconds=11),
+        "threshold-node": now - timedelta(seconds=30),
+        "old-node": now - timedelta(seconds=31),
+    })
+    monkeypatch.setattr(main, "node_lwt_offline", {"lwt-node"})
+    nodes = {node["node_id"]: node for node in main._node_statuses(now)}
+
+    assert {node_id: node["status"] for node_id, node in nodes.items()} == {
+        "idle-node": "idle",
+        "live-node": "live",
+        "lwt-node": "offline",
+        "old-node": "offline",
+        "threshold-node": "idle",
+    }
+    assert nodes["live-node"]["last_seen_ts"] == "2026-12-19T11:59:50Z"
+
+
+def test_nodes_endpoint_returns_current_status(monkeypatch):
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(main, "last_seen_ts", {"hero-01": now})
+    monkeypatch.setattr(main, "node_lwt_offline", set())
+
+    async def request_nodes():
+        import httpx
+
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+        ) as client:
+            return await client.get("/api/nodes")
+
+    response = asyncio.run(request_nodes())
+
+    assert response.status_code == 200
+    assert response.json()["nodes"][0]["node_id"] == "hero-01"
+    assert response.json()["nodes"][0]["status"] == "live"
+
+
+def test_live_mqtt_message_records_last_seen_and_clears_lwt(monkeypatch):
+    node_id = "hero-01"
+    monkeypatch.setattr(main, "last_seen_ts", {})
+    monkeypatch.setattr(main, "node_lwt_offline", {node_id})
+
+    async def accept_packet(_packet, backfill=False):
+        assert backfill is False
+
+    monkeypatch.setattr(main, "process_packet", accept_packet)
+    packet = sample_packet(
+        ts=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    )
+
+    asyncio.run(
+        main.handle_mqtt_message(
+            "city/hero-01/data",
+            json.dumps(packet),
+        )
+    )
+
+    assert main.last_seen_ts[node_id].tzinfo == timezone.utc
+    assert node_id not in main.node_lwt_offline
+
+
 @pytest.mark.parametrize("location_case", ["missing", "empty", "null", "zero"])
 def test_missing_gps_coordinates_use_configured_fallback_without_changing_detector_input(
     monkeypatch, caplog, location_case
@@ -1010,7 +1077,8 @@ def test_static_html_and_javascript_are_served_without_cache(path):
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-cache"
     if path == "/":
-        assert "/app.js?v=20261219.34" in response.text
+        assert "/app.js?v=20261219.38" in response.text
+        assert "/styles.css?v=20261219.31" in response.text
     else:
         assert "40.3765" in response.text
         assert "40.5897" not in response.text

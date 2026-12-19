@@ -34,6 +34,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_FALLBACK_LAT = 40.320071
 DEFAULT_FALLBACK_LON = 49.827177
+IDLE_AFTER_SECONDS = 10
+OFFLINE_AFTER_SECONDS = 30
 
 
 class ConnectionManager:
@@ -62,6 +64,8 @@ class ConnectionManager:
 
 connections = ConnectionManager()
 location_sources: dict[str, str] = {}
+last_seen_ts: dict[str, datetime] = {}
+node_lwt_offline: set[str] = set()
 
 SEVERITY_RANK = {
     "info": 0,
@@ -360,7 +364,10 @@ async def handle_mqtt_message(topic: str, payload: bytes | str) -> None:
             logger.warning("Ignoring invalid status on %s: %s", topic, exc)
             return
         if status.get("status") == "offline":
+            node_lwt_offline.add(topic_node)
             logger.warning("Node %s reported offline", status.get("node_id", topic_node))
+        elif status.get("status") == "online":
+            node_lwt_offline.discard(topic_node)
         return
 
     if message_type == "data":
@@ -373,6 +380,8 @@ async def handle_mqtt_message(topic: str, payload: bytes | str) -> None:
         backfill = (
             datetime.now(timezone.utc) - timestamp
         ).total_seconds() > 30
+        last_seen_ts[topic_node] = datetime.now(timezone.utc)
+        node_lwt_offline.discard(topic_node)
         if backfill:
             logger.warning(
                 "Treating stale telemetry from node %s as backfill",
@@ -554,6 +563,46 @@ async def config() -> dict[str, str]:
         "google_maps_api_key": os.getenv("GOOGLE_MAPS_API_KEY", ""),
         "map_id": os.getenv("GOOGLE_MAPS_MAP_ID", ""),
     }
+
+
+def _node_statuses(now: datetime | None = None) -> list[dict[str, Any]]:
+    reference = now or datetime.now(timezone.utc)
+    nodes = []
+    for node_id in sorted(set(last_seen_ts) | node_lwt_offline):
+        last_seen = last_seen_ts.get(node_id)
+        age_seconds = (
+            max(0.0, (reference - last_seen).total_seconds())
+            if last_seen is not None
+            else None
+        )
+        if (
+            node_id in node_lwt_offline
+            or age_seconds is None
+            or age_seconds > OFFLINE_AFTER_SECONDS
+        ):
+            status = "offline"
+        elif age_seconds > IDLE_AFTER_SECONDS:
+            status = "idle"
+        else:
+            status = "live"
+        nodes.append(
+            {
+                "node_id": node_id,
+                "last_seen_ts": (
+                    last_seen.isoformat().replace("+00:00", "Z")
+                    if last_seen is not None
+                    else None
+                ),
+                "age_s": round(age_seconds, 1) if age_seconds is not None else None,
+                "status": status,
+            }
+        )
+    return nodes
+
+
+@app.get("/api/nodes")
+async def nodes() -> dict[str, list[dict[str, Any]]]:
+    return {"nodes": _node_statuses()}
 
 
 @app.get("/api/history")
