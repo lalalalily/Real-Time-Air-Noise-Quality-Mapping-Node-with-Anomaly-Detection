@@ -18,7 +18,12 @@ from sim import (
     NODE_COUNT,
     SimulationClock,
     SyntheticEvent,
+    LiveEventScheduler,
+    advance_live_layout,
+    build_live_layout,
+    coordinate_distance_m,
     event_labels,
+    live_neighbor_counts,
     make_events,
     make_packet,
     node_coordinates,
@@ -42,6 +47,191 @@ def test_grid_coordinates_use_integer_rows_and_columns():
         (40.5977, 49.6786),
         (40.5977, 49.6836),
     ]
+
+
+def test_make_packet_uses_optional_position_without_changing_default():
+    timestamp = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    default_packet = make_packet(0, timestamp, 1, random.Random(7))
+    positioned_packet = make_packet(
+        0,
+        timestamp,
+        1,
+        random.Random(7),
+        lat=40.376543,
+        lon=49.835678,
+    )
+
+    assert (default_packet["lat"], default_packet["lon"]) == node_coordinates(0)
+    assert (positioned_packet["lat"], positioned_packet["lon"]) == (
+        40.376543,
+        49.835678,
+    )
+
+
+def test_live_layout_constraints_hold_across_200_seeds():
+    bounds = sim.LIVE_BOUNDS
+    for seed in range(200):
+        layout = build_live_layout(random.Random(seed))
+        assert len(layout) == NODE_COUNT
+        assert min(live_neighbor_counts(layout)) >= 2
+        assert min(
+            coordinate_distance_m(layout[first], layout[second])
+            for first in range(NODE_COUNT)
+            for second in range(first + 1, NODE_COUNT)
+        ) >= 60
+        nearest = [
+            min(
+                coordinate_distance_m(point, other)
+                for other_index, other in enumerate(layout)
+                if other_index != index
+            )
+            for index, point in enumerate(layout)
+        ]
+        mean = sum(nearest) / len(nearest)
+        variance = sum((distance - mean) ** 2 for distance in nearest) / len(nearest)
+        assert math.sqrt(variance) >= 20
+        assert len({point[0] for point in layout}) >= 8
+        assert len({point[1] for point in layout}) >= 8
+        assert all(
+            round(latitude, 5) == latitude
+            and round(longitude, 5) == longitude
+            and bounds[0] <= latitude <= bounds[1]
+            and bounds[2] <= longitude <= bounds[3]
+            for latitude, longitude in layout
+        )
+        visited = {0}
+        frontier = [0]
+        while frontier:
+            current = frontier.pop()
+            for other in range(NODE_COUNT):
+                if (
+                    other not in visited
+                    and coordinate_distance_m(layout[current], layout[other]) <= 550
+                ):
+                    visited.add(other)
+                    frontier.append(other)
+        assert len(visited) == NODE_COUNT
+
+
+def test_live_layout_reproduces_from_same_seed():
+    first = build_live_layout(random.Random(314159))
+    second = build_live_layout(random.Random(314159))
+
+    assert first == second
+
+
+def test_live_mobile_nodes_keep_leash_and_spatial_constraints_for_2000_steps():
+    rng = random.Random(98421)
+    layout = build_live_layout(rng)
+    anchors = list(layout)
+    mobile_nodes = tuple(sorted(rng.sample(range(NODE_COUNT), 4)))
+    headings = {node: rng.uniform(-math.pi, math.pi) for node in mobile_nodes}
+    bounds = sim.LIVE_BOUNDS
+    ever_moved = False
+
+    for _ in range(2000):
+        layout = advance_live_layout(
+            layout,
+            anchors,
+            mobile_nodes,
+            headings,
+            rng,
+            speed=1.0,
+            bounds=bounds,
+        )
+        assert min(live_neighbor_counts(layout)) >= 2
+        assert sim._layout_is_connected(layout)
+        assert min(
+            coordinate_distance_m(layout[first], layout[second])
+            for first in range(NODE_COUNT)
+            for second in range(first + 1, NODE_COUNT)
+        ) >= 40
+        assert all(
+            coordinate_distance_m(layout[node], anchors[node]) <= 150
+            for node in mobile_nodes
+        )
+        assert all(
+            bounds[0] <= latitude <= bounds[1]
+            and bounds[2] <= longitude <= bounds[3]
+            for latitude, longitude in layout
+        )
+        assert all(layout[node] == anchors[node] for node in range(NODE_COUNT) if node not in mobile_nodes)
+        ever_moved = ever_moved or any(
+            coordinate_distance_m(layout[node], anchors[node]) > 1
+            for node in mobile_nodes
+        )
+    assert ever_moved
+
+
+def test_live_plume_footprint_uses_current_layout_positions():
+    scheduler = LiveEventScheduler(random.Random(1))
+    scheduler.active_event = (
+        1,
+        "Combustion / chemical fumes",
+        0,
+        0,
+        10,
+        False,
+    )
+    scheduler.next_event_step = 100
+    layout = [(40.3765, 49.8355)] + [
+        (40.3840, 49.8355) for _ in range(NODE_COUNT - 1)
+    ]
+
+    outside = scheduler.events_for_step(1, layout)
+    layout[1] = (40.3800, 49.8355)
+    inside = scheduler.events_for_step(2, layout)
+
+    assert 1 not in outside
+    assert 1 in inside
+
+
+def test_live_steps_tag_only_selected_nodes_as_mobile():
+    rng = random.Random(31)
+    layout = build_live_layout(rng)
+    mobile_nodes = (2, 8, 11)
+    steps = sim.iter_live_steps(
+        SimulationClock(datetime(2026, 12, 1, tzinfo=timezone.utc)),
+        rng,
+        layout=layout,
+        mobile_nodes=mobile_nodes,
+    )
+
+    first_step = next(steps)
+
+    assert {
+        index
+        for index, (packet, _ground_truth) in enumerate(first_step)
+        if packet["mode"] == "mobile"
+    } == set(mobile_nodes)
+    assert [
+        (packet["lat"], packet["lon"])
+        for packet, _ground_truth in first_step
+    ] == layout
+
+
+def test_live_and_dataset_seed_options_are_separate():
+    live_args = sim.make_parser().parse_args(["--seed", "31", "--mobile", "3"])
+    dataset_args = sim.make_parser().parse_args(
+        [
+            "dataset",
+            "--days",
+            "1",
+            "--start",
+            "2026-12-01T00:00:00Z",
+            "--seed",
+            "42",
+            "--events",
+            "0",
+            "--out",
+            "unused.jsonl",
+        ]
+    )
+
+    assert live_args.live_seed == 31
+    assert live_args.mobile == 3
+    assert dataset_args.seed == 42
+    assert dataset_args.live_seed is None
 
 
 def test_speed_ten_keeps_virtual_timestamps_unique_per_node():

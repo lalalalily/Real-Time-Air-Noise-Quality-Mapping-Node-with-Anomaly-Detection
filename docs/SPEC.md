@@ -165,6 +165,7 @@ Before applying this precedence, at least one detector layer (`L0`–`L5`) must 
 - Mount `app.mount("/", StaticFiles(directory="frontend", html=True), name="frontend")` **last** so API routes (`/api/health`, `/api/config`, `/api/history`, `/ws`) are never shadowed.
 - `GET /api/config`: Returns `{"google_maps_api_key": ..., "map_id": ...}` from `.env` (never hardcode keys in HTML/JS).
 - `GET /api/history`: Returns UTC time-bucketed telemetry for the 24-hour replay slider.
+- MQTT telemetry with missing, empty, null, or `(0, 0)` coordinates uses `DEFAULT_FALLBACK_LAT` / `DEFAULT_FALLBACK_LON` (defaults `40.320071`, `49.827177`) after detector processing; live API packets tag the source as `gps` or `configured_fallback`.
 - **Google Maps JS API:** Load via `google.maps.importLibrary("maps")` and `google.maps.importLibrary("marker")`. Render nodes with `AdvancedMarkerElement`, mobile GPS trails as consecutive two-point `google.maps.Polyline` segments, and the `75 m x 75 m` IDW heatmap (masked beyond `650 m`) as GeoJSON `Polygon` features via `map.data` (do NOT use `HeatmapLayer`).
 
 ### Telegram Notifications (`backend/alerts.py`)
@@ -176,7 +177,8 @@ Before applying this precedence, at least one detector layer (`L0`–`L5`) must 
 
 ### City Simulator (`sim.py`)
 
-- **Grid:** 12 nodes (`sim-00`..`sim-11`) in a `4 x 3` grid (`lat = round(40.5897 + 0.004 * (i // 4), 5)`, `lon = round(49.6686 + 0.005 * (i % 4), 5)`).
+- **Deterministic dataset grid:** Dataset generation keeps 12 nodes (`sim-00`..`sim-11`) in a `4 x 3` grid (`lat = round(40.5897 + 0.004 * (i // 4), 5)`, `lon = round(49.6686 + 0.005 * (i % 4), 5)`).
+- **Live-only layout and mobility:** `run_live` rejection-samples a non-grid layout inside central Baku (`40.3720–40.3810`, `49.8250–49.8460`; center `40.3765, 49.8355`) with at least two neighbors within `550 m` and `60 m` minimum initial separation. It chooses four mobile nodes by default (`--mobile`) with a `150 m` anchor leash; `--seed` reproduces a run, while an omitted seed is generated per run. Center and bounds are configurable through the `--center-lat`, `--center-lon`, `--lat-min`, `--lat-max`, `--lon-min`, and `--lon-max` options or corresponding `LIVE_*` environment variables. Live plume membership is recalculated from current positions within `650 m`.
 - **Zones (`i % 4`):** `highway (0.80, 68)`, `industrial (0.75, 62)`, `residential (0.95, 42)`, `park (1.00, 28)`.
 - **Virtual clock & curves:** Advance a virtual UTC clock by `5 s` per step regardless of `--speed` wall-clock sleep (`5.0 / speed`); the event schedule and generated data do not depend on `--speed`. Compute `08:30` and `18:00` rush-hour Gaussian peaks in `ZoneInfo("Asia/Baku")`. The diurnal temperature curve uses continuous time (`hour + minute/60 + second/3600`). Scale `gas_voltage = min(2.50, max(0.0, gas_ratio * 2.00))` before mapping `0–2.50 V` to `0–4095` ADC counts; `gas_ratio = 1.0` gives `2.00 V` and `3276` counts. Clamp ordinary gas synthesis to `[0, 1.20]`; `gas_ratio = 1.25` is reserved for the rail-fault profile and maps to the `4095` ADC rail. Enforce `noise_peak >= noise_idx` on bursts.
 - **Gas-ratio synthesis:** Start from the zone `base_gas_ratio`, subtract `0.08 * rush_intensity`, add Gaussian noise with standard deviation `0.012`, and clamp to `[0, 1.20]`. No physical `$R_0$` sensor calculation is implemented by the simulator.

@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend import detector, main
 from backend.db import (
+    Event,
     Reading,
     _database_url,
     _set_session_timezone,
@@ -25,6 +26,7 @@ from backend.detector import last_live_ts, reset_detector_state
 class RecordingSession:
     def __init__(self, events):
         self.events = events
+        self.readings = []
 
     async def __aenter__(self):
         return self
@@ -36,7 +38,54 @@ class RecordingSession:
         return self
 
     def add(self, event):
+        if event.id is None:
+            event.id = len(self.events) + 1
         self.events.append(event)
+
+    async def execute(self, statement):
+        entity = statement.column_descriptions[0].get("entity")
+        params = statement.compile().params
+        node_id = params.get("node_id_1")
+        if entity is Event:
+            matching = [
+                event for event in self.events if event.node_id == node_id
+            ]
+            result = max(
+                matching,
+                key=lambda event: (_utc_naive(event.end_ts), event.id),
+                default=None,
+            )
+        elif entity is Reading:
+            start = params.get("ts_1")
+            end = params.get("ts_2")
+            label = params.get("event_label_1")
+            result = next(
+                (
+                    reading
+                    for reading in self.readings
+                    if reading.node_id == node_id
+                    and reading.event_label == label
+                    and start < reading.ts <= end
+                ),
+                None,
+            )
+        else:
+            raise AssertionError(f"Unexpected query entity: {entity}")
+        return RecordingResult(result)
+
+
+class RecordingResult:
+    def __init__(self, value):
+        self.value = value
+
+    def scalar_one_or_none(self):
+        return self.value
+
+
+def _utc_naive(value):
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 def sample_packet(**overrides):
@@ -80,7 +129,15 @@ def _patch_packet_side_effects(monkeypatch):
     broadcasts = []
     session = RecordingSession(events)
 
-    async def insert_reading(_detected, session=None):
+    async def insert_reading(detected, session=None):
+        timestamp = datetime.fromisoformat(
+            detected["ts"].replace("Z", "+00:00")
+        )
+        values = dict(detected)
+        values["ts"] = _utc_naive(timestamp)
+        session.readings.append(
+            SimpleNamespace(**values)
+        )
         return None
 
     async def capture_alert(detected, severity, backfill=False):
@@ -169,6 +226,149 @@ def test_status_message_requires_aware_timestamp(caplog):
 
     assert "Ignoring invalid status" in caplog.text
     assert "timezone-aware" in caplog.text
+
+
+@pytest.mark.parametrize("location_case", ["missing", "empty", "null", "zero"])
+def test_missing_gps_coordinates_use_configured_fallback_without_changing_detector_input(
+    monkeypatch, caplog, location_case
+):
+    reset_detector_state()
+    monkeypatch.setattr(main, "location_sources", {})
+    monkeypatch.delenv("DEFAULT_FALLBACK_LAT", raising=False)
+    monkeypatch.delenv("DEFAULT_FALLBACK_LON", raising=False)
+    detector_inputs = []
+    persisted = []
+    broadcasts = []
+
+    packet = sample_packet(
+        ts=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        mode="mobile",
+        fix=False,
+    )
+    if location_case == "missing":
+        packet.pop("lat")
+        packet.pop("lon")
+    elif location_case == "empty":
+        packet["lat"] = ""
+        packet["lon"] = ""
+    elif location_case == "null":
+        packet["lat"] = None
+        packet["lon"] = None
+    else:
+        packet["lat"] = 0
+        packet["lon"] = 0
+
+    def fake_detect(detected_packet, backfill=False):
+        detector_inputs.append(dict(detected_packet))
+        return {
+            **detected_packet,
+            "is_fault": False,
+            "triggered_layers": "",
+            "event_label": "Normal",
+        }
+
+    async def capture_persist(detected, backfill):
+        persisted.append(dict(detected))
+        return None
+
+    async def capture_broadcast(detected):
+        broadcasts.append(dict(detected))
+
+    monkeypatch.setattr(main, "detect_packet", fake_detect)
+    monkeypatch.setattr(main, "_persist_packet", capture_persist)
+    monkeypatch.setattr(main.connections, "broadcast", capture_broadcast)
+
+    with caplog.at_level("INFO", logger="backend.main"):
+        asyncio.run(
+            main.handle_mqtt_message(
+                "city/hero-01/data",
+                json.dumps(packet),
+            )
+        )
+
+    for detector_packet in detector_inputs:
+        assert detector_packet == packet
+    assert persisted[0]["lat"] == pytest.approx(40.320071)
+    assert persisted[0]["lon"] == pytest.approx(49.827177)
+    assert persisted[0]["location_source"] == "configured_fallback"
+    assert broadcasts[0]["location_source"] == "configured_fallback"
+    assert main.location_sources["hero-01"] == "configured_fallback"
+    assert "location_source=configured_fallback" in caplog.text
+
+
+def test_valid_gps_coordinates_are_preserved_and_tagged(monkeypatch):
+    reset_detector_state()
+    monkeypatch.setattr(main, "location_sources", {})
+    location = (40.123456789, 49.987654321)
+    packet = sample_packet(
+        ts=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        lat=location[0],
+        lon=location[1],
+    )
+    captured = []
+
+    def fake_detect(detected_packet, backfill=False):
+        return {
+            **detected_packet,
+            "is_fault": False,
+            "triggered_layers": "",
+            "event_label": "Normal",
+        }
+
+    async def capture_persist(detected, backfill):
+        captured.append(dict(detected))
+        return None
+
+    monkeypatch.setattr(main, "detect_packet", fake_detect)
+    monkeypatch.setattr(main, "_persist_packet", capture_persist)
+
+    asyncio.run(main.handle_mqtt_message("city/hero-01/data", json.dumps(packet)))
+
+    assert (captured[0]["lat"], captured[0]["lon"]) == location
+    assert captured[0]["location_source"] == "gps"
+    assert main.location_sources["hero-01"] == "gps"
+
+
+def test_fallback_coordinates_reach_the_reading_insert_after_detection(monkeypatch):
+    reset_detector_state()
+    monkeypatch.setattr(main, "location_sources", {})
+    packet = sample_packet(
+        ts=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        fix=False,
+    )
+    packet.pop("lat")
+    packet.pop("lon")
+    detector_inputs = []
+    reading_rows = []
+    session = RecordingSession([])
+
+    def fake_detect(detected_packet, backfill=False):
+        detector_inputs.append(dict(detected_packet))
+        return {
+            **detected_packet,
+            "is_fault": False,
+            "triggered_layers": "",
+            "event_label": "Normal",
+        }
+
+    async def capture_insert(detected, session=None):
+        reading_rows.append(dict(detected))
+
+    async def capture_broadcast(_payload):
+        return None
+
+    monkeypatch.setattr(main, "detect_packet", fake_detect)
+    monkeypatch.setattr(main, "SessionLocal", lambda: session)
+    monkeypatch.setattr(main, "insert_reading", capture_insert)
+    monkeypatch.setattr(main.connections, "broadcast", capture_broadcast)
+
+    asyncio.run(main.process_packet(packet))
+
+    assert "lat" not in detector_inputs[0]
+    assert "lon" not in detector_inputs[0]
+    assert reading_rows[0]["lat"] == pytest.approx(40.320071)
+    assert reading_rows[0]["lon"] == pytest.approx(49.827177)
+    assert reading_rows[0]["location_source"] == "configured_fallback"
 
 
 def test_stale_live_data_is_persisted_as_backfill_without_live_side_effects(
@@ -508,6 +708,313 @@ def test_health_returns_degraded_200_when_mqtt_is_disconnected(monkeypatch):
         "mqtt_connected": False,
         "last_message_ts": "2026-12-13T09:15:00Z",
     }
+
+
+@pytest.mark.parametrize(
+    ("source", "coordinates"),
+    [
+        ("configured_fallback", (40.320071, 49.827177)),
+        ("gps", (40.123456, 49.987654)),
+    ],
+)
+def test_history_events_include_trigger_metrics_and_cached_location_source(
+    monkeypatch, source, coordinates
+):
+    event_time = datetime(2026, 12, 18, 12, 30)
+    event_row = {
+        "id": 1,
+        "node_id": "hero-01",
+        "start_ts": event_time,
+        "end_ts": event_time,
+        "lat": 40.5897,
+        "lon": 49.6686,
+        "triggered_layers": "L1",
+        "event_label": "Combustion / chemical fumes",
+        "severity": "medium",
+        "sim": False,
+        "gas_ratio": 0.42,
+        "noise_idx": 78.5,
+        "temp": 36.2,
+        "rh": 61.2,
+    }
+    reading_row = {
+        "node_id": "hero-01",
+        "lat": coordinates[0],
+        "lon": coordinates[1],
+        "fix": 0,
+    }
+    monkeypatch.setattr(
+        main, "location_sources", {"hero-01": source}
+    )
+    statements = []
+
+    class FakeResult:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def mappings(self):
+            return self
+
+        def all(self):
+            return self.rows
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, _exc_type, _exc, _traceback):
+            return False
+
+        async def execute(self, statement):
+            statements.append(statement)
+            return FakeResult(
+                [reading_row] if len(statements) == 1 else [event_row]
+            )
+
+    monkeypatch.setattr(main, "SessionLocal", FakeSession)
+
+    async def request_history():
+        import httpx
+
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+        ) as client:
+            return await client.get("/api/history")
+
+    response = asyncio.run(request_history())
+
+    assert response.status_code == 200
+    event = response.json()["events"][0]
+    assert {
+        field: event[field]
+        for field in ("gas_ratio", "noise_idx", "temp", "rh")
+    } == {
+        "gas_ratio": 0.42,
+        "noise_idx": 78.5,
+        "temp": 36.2,
+        "rh": 61.2,
+    }
+    reading = response.json()["readings"][0]
+    assert reading["location_source"] == source
+    assert (reading["lat"], reading["lon"]) == coordinates
+    assert "LEFT OUTER JOIN readings" in str(
+        statements[1].compile(dialect=mysql.dialect())
+    )
+
+
+def _event_packet(node_id, timestamp, seq, **overrides):
+    packet = sample_packet(
+        node_id=node_id,
+        ts=timestamp.isoformat().replace("+00:00", "Z"),
+        seq=seq,
+        mode="stationary",
+        gas_ratio=0.42 + seq / 100,
+        gas_raw=round((0.42 + seq / 100) * 4095),
+        event_label=overrides.pop("event_label", "Combustion / chemical fumes"),
+        forced_fault=overrides.pop("forced_fault", False),
+        **overrides,
+    )
+    return packet
+
+
+def _install_forced_event_detector(monkeypatch):
+    def fake_detect(packet, backfill=False):
+        return {
+            **packet,
+            "is_fault": packet.pop("forced_fault", False),
+            "triggered_layers": "L1",
+            "event_label": packet.get("event_label", "Normal"),
+        }
+
+    monkeypatch.setattr(main, "detect_packet", fake_detect)
+
+
+def test_consecutive_anomaly_ticks_merge_preserve_onset_and_alert_once(monkeypatch):
+    reset_detector_state()
+    monkeypatch.setattr(main, "location_sources", {})
+    events, alerts, broadcasts = _patch_packet_side_effects(monkeypatch)
+    _install_forced_event_detector(monkeypatch)
+    start = datetime.now(timezone.utc).replace(microsecond=0)
+
+    for seq, (seconds, fault) in enumerate(
+        ((0, False), (5, True), (10, False))
+    ):
+        asyncio.run(
+            main.process_packet(
+                _event_packet(
+                    "episode-node",
+                    start + timedelta(seconds=seconds),
+                    seq,
+                    forced_fault=fault,
+                )
+            )
+        )
+
+    assert len(events) == 1
+    event = events[0]
+    assert event.start_ts == _utc_naive(start)
+    assert event.end_ts == _utc_naive(start + timedelta(seconds=10))
+    assert event.severity == "high"
+    assert len(alerts) == 1
+    assert len(broadcasts) == 3
+    assert [
+        (
+            packet["event_id"],
+            packet["start_ts"],
+            packet["end_ts"],
+            packet["severity"],
+        )
+        for packet in broadcasts
+    ] == [
+        (
+            event.id,
+            start.isoformat().replace("+00:00", "Z"),
+            (start + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z"),
+            severity,
+        )
+        for seconds, severity in ((0, "medium"), (5, "high"), (10, "high"))
+    ]
+
+    class FakeResult:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def mappings(self):
+            return self
+
+        def all(self):
+            return self.rows
+
+    class HistorySession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, _exc_type, _exc, _traceback):
+            return False
+
+        async def execute(self, statement):
+            if statement.column_descriptions[0].get("entity") is None:
+                return FakeResult([])
+            onset = next(
+                reading
+                for reading in recording_session.readings
+                if reading.node_id == event.node_id
+                and reading.ts == event.start_ts
+            )
+            row = {
+                "id": event.id,
+                "node_id": event.node_id,
+                "start_ts": event.start_ts,
+                "end_ts": event.end_ts,
+                "lat": event.lat,
+                "lon": event.lon,
+                "triggered_layers": event.triggered_layers,
+                "event_label": event.event_label,
+                "severity": event.severity,
+                "sim": event.sim,
+                "gas_ratio": onset.gas_ratio,
+                "noise_idx": onset.noise_idx,
+                "temp": onset.temp,
+                "rh": onset.rh,
+            }
+            return FakeResult([row])
+
+    recording_session = main.SessionLocal()
+    monkeypatch.setattr(main, "SessionLocal", HistorySession)
+    history = asyncio.run(main.history())
+    history_event = history["events"][0]
+    assert history_event["start_ts"] == start.isoformat().replace("+00:00", "Z")
+    assert history_event["end_ts"] == (
+        start + timedelta(seconds=10)
+    ).isoformat().replace("+00:00", "Z")
+    assert history_event["gas_ratio"] == pytest.approx(0.42)
+    assert history_event["noise_idx"] == pytest.approx(38.4)
+    assert history_event["temp"] == pytest.approx(18.4)
+    assert history_event["rh"] == pytest.approx(61.2)
+
+
+@pytest.mark.parametrize(
+    "ticks",
+    [
+        ((0, "Combustion / chemical fumes"), (5, "Heavy traffic")),
+        (
+            (0, "Combustion / chemical fumes"),
+            (5, "Normal"),
+            (10, "Combustion / chemical fumes"),
+        ),
+        ((0, "Combustion / chemical fumes"), (16, "Combustion / chemical fumes")),
+    ],
+    ids=("label-change", "normal-between", "gap-over-15-seconds"),
+)
+def test_event_episode_break_conditions_create_new_rows(monkeypatch, ticks):
+    reset_detector_state()
+    monkeypatch.setattr(main, "location_sources", {})
+    events, _alerts, _broadcasts = _patch_packet_side_effects(monkeypatch)
+    _install_forced_event_detector(monkeypatch)
+    start = datetime.now(timezone.utc).replace(microsecond=0)
+    node_id = "break-node"
+
+    for seq, (seconds, label) in enumerate(ticks):
+        asyncio.run(
+            main.process_packet(
+                _event_packet(
+                    node_id,
+                    start + timedelta(seconds=seconds),
+                    seq,
+                    event_label=label,
+                )
+            )
+        )
+
+    assert len(events) == 2
+    assert events[0].start_ts != events[1].start_ts
+
+
+def test_out_of_order_and_duplicate_event_ticks_keep_one_row_and_latest_end(monkeypatch):
+    reset_detector_state()
+    monkeypatch.setattr(main, "location_sources", {})
+    events, _alerts, _broadcasts = _patch_packet_side_effects(monkeypatch)
+    _install_forced_event_detector(monkeypatch)
+    start = datetime.now(timezone.utc).replace(microsecond=0)
+
+    for seq, seconds in enumerate((0, 10, 5, 10)):
+        asyncio.run(
+            main.process_packet(
+                _event_packet(
+                    "ordered-node",
+                    start + timedelta(seconds=seconds),
+                    seq,
+                )
+            )
+        )
+
+    assert len(events) == 1
+    assert events[0].end_ts == _utc_naive(start + timedelta(seconds=10))
+
+
+@pytest.mark.parametrize("path", ["/", "/app.js"])
+def test_static_html_and_javascript_are_served_without_cache(path):
+    async def request_asset():
+        import httpx
+
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+        ) as client:
+            return await client.get(path)
+
+    response = asyncio.run(request_asset())
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-cache"
+    if path == "/":
+        assert "/app.js?v=20261219.34" in response.text
+    else:
+        assert "40.3765" in response.text
+        assert "40.5897" not in response.text
+        assert "49.6686" not in response.text
 
 
 def test_duplicate_node_timestamp_uses_mysql_noop_upsert():

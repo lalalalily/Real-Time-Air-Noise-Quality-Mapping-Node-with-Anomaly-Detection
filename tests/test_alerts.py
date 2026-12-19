@@ -353,6 +353,27 @@ def test_incremental_sync_uses_last_update_offset(monkeypatch, tmp_path):
     assert registry.last_update_id == 17
 
 
+def test_subscriber_sync_logs_http_error_without_traceback(
+    monkeypatch, tmp_path, caplog
+):
+    registry = setup_dispatch(monkeypatch, tmp_path)
+
+    async def fail_get(_self, _url, params=None):
+        raise httpx.ConnectError(
+            "network unavailable",
+            request=httpx.Request("GET", "https://api.telegram.org/test"),
+        )
+
+    monkeypatch.setattr(FakeClient, "get", fail_get)
+
+    with caplog.at_level("WARNING", logger="backend.alerts"):
+        asyncio.run(alerts.sync_subscribers(registry))
+
+    assert "Telegram subscriber synchronization failed" in caplog.text
+    assert "(ConnectError): network unavailable" in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
+
+
 def test_subscribers_persist_across_registry_instances(monkeypatch, tmp_path):
     setup_dispatch(monkeypatch, tmp_path)
     path = tmp_path / "nested" / "registry.json"
