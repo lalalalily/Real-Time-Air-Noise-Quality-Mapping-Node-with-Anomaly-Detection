@@ -108,11 +108,15 @@ function showError(message) {
 }
 
 function updateThemeChrome() {
-  const label = state.themeMode[0].toUpperCase() + state.themeMode.slice(1);
+  const visibleTheme = state.resolvedTheme === "dark" ? "Dark" : "Light";
+  const nextTheme = state.resolvedTheme === "dark" ? "Light" : "Dark";
   const button = $("#theme-toggle");
-  button.setAttribute("aria-label", `Theme: ${label}`);
-  button.title = `Theme: ${label}`;
-  $("#theme-label").textContent = label;
+  button.setAttribute("aria-label", `Switch to ${nextTheme} theme`);
+  button.title = `Switch to ${nextTheme} theme`;
+  $("#theme-label").textContent = visibleTheme;
+  document.querySelectorAll(".theme-option").forEach((option) => {
+    option.setAttribute("aria-checked", String(option.dataset.themeMode === state.themeMode));
+  });
   document.querySelector('meta[name="theme-color"]').content =
     getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
 }
@@ -381,6 +385,12 @@ function displayLayer() {
     .join(", ")})`;
   $("#kpi-air").textContent = formatValue(numericAverage(currentReadings(), "gas_ratio"), 2);
   $("#kpi-noise").textContent = formatValue(numericAverage(currentReadings(), "noise_idx"));
+}
+
+function updateKpiLayerEmphasis() {
+  document.querySelectorAll("[data-kpi-layer]").forEach((metric) => {
+    metric.classList.toggle("is-active", metric.dataset.kpiLayer === state.layer);
+  });
 }
 
 function markerContent(reading) {
@@ -962,8 +972,7 @@ function selectedTimeForSlider(value) {
 }
 
 function shouldAutoCollapseLegend() {
-  return window.innerWidth < 1100
-    || (state.eventsOpen && window.innerWidth < 1440);
+  return window.innerWidth < 1100;
 }
 
 function updateLegendCollapse() {
@@ -971,6 +980,22 @@ function updateLegendCollapse() {
   const legend = $("#map-legend");
   legend.classList.toggle("is-collapsed", collapsed);
   $("#legend-toggle").setAttribute("aria-expanded", String(!collapsed));
+}
+
+function closeThemeMenu(restoreFocus = false) {
+  const toggle = $("#theme-menu-toggle");
+  $("#theme-menu").hidden = true;
+  toggle.setAttribute("aria-expanded", "false");
+  if (restoreFocus) toggle.focus({ preventScroll: true });
+}
+
+function openThemeMenu() {
+  const toggle = $("#theme-menu-toggle");
+  const menu = $("#theme-menu");
+  menu.hidden = false;
+  toggle.setAttribute("aria-expanded", "true");
+  const activeOption = menu.querySelector(`[data-theme-mode="${state.themeMode}"]`);
+  (activeOption || menu.querySelector(".theme-option")).focus({ preventScroll: true });
 }
 
 function setEventsOpen(open) {
@@ -981,10 +1006,9 @@ function setEventsOpen(open) {
   if (open) drawer.removeAttribute("inert");
   else drawer.setAttribute("inert", "");
   $("#events-toggle").setAttribute("aria-expanded", String(open));
-  $(".workspace").classList.toggle("events-open", open);
   updateLegendCollapse();
-  if (open) $("#events-close").focus();
-  else $("#events-toggle").focus();
+  if (open) $("#events-close").focus({ preventScroll: true });
+  else $("#events-toggle").focus({ preventScroll: true });
 }
 
 function setupControls() {
@@ -994,6 +1018,7 @@ function setupControls() {
       document.querySelectorAll("[data-layer]").forEach((item) => {
         item.setAttribute("aria-pressed", String(item === button));
       });
+      updateKpiLayerEmphasis();
       renderMapData();
     });
   });
@@ -1013,14 +1038,48 @@ function setupControls() {
   });
   window.addEventListener("resize", updateLegendCollapse);
   $("#theme-toggle").addEventListener("click", () => {
-    const modes = ["system", "light", "dark"];
-    applyTheme(modes[(modes.indexOf(state.themeMode) + 1) % modes.length]);
+    applyTheme(state.resolvedTheme === "dark" ? "light" : "dark");
+  });
+  $("#theme-menu-toggle").addEventListener("click", () => {
+    if ($("#theme-menu").hidden) openThemeMenu();
+    else closeThemeMenu();
+  });
+  $("#theme-menu").addEventListener("click", (event) => {
+    const option = event.target.closest("[data-theme-mode]");
+    if (!option) return;
+    applyTheme(option.dataset.themeMode);
+    closeThemeMenu(true);
+  });
+  $("#theme-menu").addEventListener("keydown", (event) => {
+    const options = [...$("#theme-menu").querySelectorAll(".theme-option")];
+    const currentIndex = options.indexOf(document.activeElement);
+    let nextIndex;
+    if (event.key === "ArrowDown") nextIndex = (currentIndex + 1) % options.length;
+    else if (event.key === "ArrowUp") nextIndex = (currentIndex - 1 + options.length) % options.length;
+    else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = options.length - 1;
+    else if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeThemeMenu(true);
+      return;
+    } else {
+      return;
+    }
+    event.preventDefault();
+    options[nextIndex].focus({ preventScroll: true });
+  });
+  document.addEventListener("click", (event) => {
+    if (!$("#theme-control").contains(event.target) && !$("#theme-menu").hidden) {
+      closeThemeMenu();
+    }
   });
   const systemTheme = window.matchMedia("(prefers-color-scheme: dark)");
   systemTheme.addEventListener("change", () => {
     if (state.themeMode === "system") applyTheme("system");
   });
   updateThemeChrome();
+  updateKpiLayerEmphasis();
   updateLegendCollapse();
   $("#history-slider").addEventListener("input", (event) => {
     stopPlayback();

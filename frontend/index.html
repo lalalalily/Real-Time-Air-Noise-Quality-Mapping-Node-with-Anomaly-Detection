@@ -18,7 +18,7 @@
         window.__anmConfigError = error;
       });
     </script>
-    <link rel="stylesheet" href="/styles.css?v=20261219.9">
+    <link rel="stylesheet" href="/styles.css?v=20261219.14">
     <script>
       (() => {
         const stored = localStorage.getItem("anm-theme");
@@ -70,17 +70,56 @@
           </div>
         </div>
         <div class="kpis" aria-label="Network summary">
-          <div class="kpi"><div class="kpi-label">Nodes</div><div class="kpi-value" id="kpi-nodes">—</div></div>
-          <div class="kpi"><div class="kpi-label">Air avg</div><div class="kpi-value" id="kpi-air">—</div></div>
-          <div class="kpi"><div class="kpi-label">Noise avg</div><div class="kpi-value" id="kpi-noise">—</div></div>
+          <div class="kpi kpi-nodes">
+            <span class="kpi-label">Nodes</span>
+            <span class="kpi-value" id="kpi-nodes">—</span>
+          </div>
+          <div class="kpi is-active" data-kpi-layer="gas_ratio">
+            <span class="kpi-label">Air<span class="kpi-label-long"> avg</span></span>
+            <span class="kpi-reading"><span class="kpi-value" id="kpi-air">—</span></span>
+          </div>
+          <div class="kpi" data-kpi-layer="noise_idx">
+            <span class="kpi-label">Noise<span class="kpi-label-long"> avg</span></span>
+            <span class="kpi-reading"><span class="kpi-value" id="kpi-noise">—</span><span class="kpi-unit">dB</span></span>
+          </div>
         </div>
         <div class="header-actions">
           <button class="header-button events-button" id="events-toggle" type="button" aria-controls="log-drawer" aria-expanded="false">
             Events <span class="event-count" id="header-event-count">0</span>
           </button>
-          <button class="header-button theme-button" id="theme-toggle" type="button" aria-label="Theme: System" title="Theme: System">
-            <span aria-hidden="true">◐</span><span id="theme-label">System</span>
-          </button>
+          <div class="theme-control" id="theme-control">
+            <div class="theme-pill" id="theme-pill">
+              <button class="header-button theme-button" id="theme-toggle" type="button" aria-label="Switch to Dark theme" title="Switch to Dark theme">
+                <span id="theme-icon" aria-hidden="true">
+                  <svg class="theme-icon-light" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="4"></circle>
+                    <path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"></path>
+                  </svg>
+                  <svg class="theme-icon-dark" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M20.985 12.486A9 9 0 1 1 11.514 3.015c.382-.062.671.343.402.631a6 6 0 0 0 8.438 8.438c.288-.268.692.021.631.402Z"></path>
+                  </svg>
+                </span>
+                <span id="theme-label">Light</span>
+              </button>
+              <button class="header-button theme-menu-toggle" id="theme-menu-toggle" type="button" aria-label="Choose theme" aria-haspopup="menu" aria-expanded="false" aria-controls="theme-menu">
+                <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m6 9 6 6 6-6"></path>
+                </svg>
+              </button>
+            </div>
+            <div class="theme-menu" id="theme-menu" role="menu" aria-label="Theme options" hidden>
+              <button class="theme-option" type="button" role="menuitemradio" data-theme-mode="light" aria-checked="false">
+                <span>Light</span><span class="theme-menu-check" aria-hidden="true">✓</span>
+              </button>
+              <button class="theme-option" type="button" role="menuitemradio" data-theme-mode="dark" aria-checked="false">
+                <span>Dark</span><span class="theme-menu-check" aria-hidden="true">✓</span>
+              </button>
+              <button class="theme-option" type="button" role="menuitemradio" data-theme-mode="system" aria-checked="true">
+                <span>System</span>
+                <span class="theme-menu-check" aria-hidden="true">✓</span>
+              </button>
+            </div>
+          </div>
           <div class="status-pill connecting" id="connection-status" role="status" aria-live="polite">
             <span class="status-dot"></span><span class="status-copy" id="connection-label">Connecting</span>
           </div>
@@ -135,6 +174,6 @@
         </aside>
       </section>
     </main>
-    <script src="/app.js?v=20261219.10" defer></script>
+    <script src="/app.js?v=20261219.15" defer></script>
   </body>
 </html>
