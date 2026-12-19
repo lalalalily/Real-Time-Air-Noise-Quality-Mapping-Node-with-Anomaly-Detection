@@ -4,23 +4,34 @@ performance.mark("anm:script-start");
 
 const STALE_AFTER_MS = 15000;
 const OFFLINE_AFTER_MS = 60000;
-const MAP_REVEAL_TIMEOUT_MS = 8000;
-const COLOR_STOPS = Object.freeze({
-  gas_ratio: Object.freeze([
-    Object.freeze({ at: 0, color: "#d9514c" }),
-    Object.freeze({ at: 0.3, color: "#ec9a48" }),
-    Object.freeze({ at: 0.62, color: "#d2c75b" }),
-    Object.freeze({ at: 0.83, color: "#4cae89" }),
-    Object.freeze({ at: 1, color: "#4cae89" }),
-  ]),
-  noise_idx: Object.freeze([
-    Object.freeze({ at: 0, color: "#4cae89" }),
-    Object.freeze({ at: 0.35, color: "#d2c75b" }),
-    Object.freeze({ at: 0.65, color: "#ec9a48" }),
-    Object.freeze({ at: 0.82, color: "#d9514c" }),
-    Object.freeze({ at: 1, color: "#d9514c" }),
-  ]),
+const ACTIVE_EVENT_WINDOW_MS = 30 * 60 * 1000;
+const TRAIL_WINDOW_MS = 30 * 60 * 1000;
+const TRAIL_SAMPLE_INTERVAL_MS = 30 * 1000;
+const INITIAL_FIT_MAX_ZOOM = 15;
+const HEATMAP_ALPHA = Object.freeze({ light: 0.23, dark: 0.32 });
+const MARKER_DIMENSIONS = Object.freeze({
+  fixed: Object.freeze({ width: 40, height: 48 }),
+  mobile: Object.freeze({ width: 44, height: 52 }),
+  real: Object.freeze({ width: 48, height: 56 }),
 });
+const NODE_CATEGORY_OPTIONS = Object.freeze([
+  Object.freeze({ value: "real", label: "Real", summary: "Real" }),
+  Object.freeze({ value: "mobile", label: "Mobile (sim)", summary: "Mobile" }),
+  Object.freeze({ value: "fixed", label: "Fixed (sim)", summary: "Fixed" }),
+]);
+const ALL_NODE_CATEGORIES = Object.freeze(NODE_CATEGORY_OPTIONS.map(({ value }) => value));
+const HEATMAP_ANCHORS = Object.freeze({
+  gas_ratio: Object.freeze({ min: 0.45, max: 1.1 }),
+  noise_idx: Object.freeze({ min: 25, max: 85 }),
+});
+const MAP_REVEAL_TIMEOUT_MS = 8000;
+const COLOR_STOPS = Object.freeze([
+  Object.freeze({ at: 0, color: "#440154" }),
+  Object.freeze({ at: 0.25, color: "#3b528b" }),
+  Object.freeze({ at: 0.5, color: "#21918c" }),
+  Object.freeze({ at: 0.75, color: "#5ec962" }),
+  Object.freeze({ at: 1, color: "#fde725" }),
+]);
 
 function markStartup(name) {
   const markName = `anm:${name}`;
@@ -60,19 +71,25 @@ const state = {
   mapInteractionActive: false,
   surfaceRenderFrame: null,
   activePopup: null,
+  heatmapOverlay: null,
+  heatmapBuffer: null,
+  heatmapDrawCount: 0,
+  heatmapOpacity: null,
   trails: [],
   historyStart: null,
   historyEnd: null,
+  historyLoaded: false,
   selectedTime: null,
   layer: "gas_ratio",
-  filter: "all",
+  nodeCategories: new Set(ALL_NODE_CATEGORIES),
+  eventFilter: "all",
+  playbackSpeed: 1,
   playbackTimer: null,
   ws: null,
   wsConnectedAt: null,
   lastMessageAt: null,
   connectionLost: false,
   reconnectTimer: null,
-  refreshTimer: null,
   statusTimer: null,
   themeMode: window.__anmThemeMode || "system",
   resolvedTheme: document.documentElement.dataset.theme || "light",
@@ -148,6 +165,11 @@ function teardownMap() {
     state.surfaceRenderFrame = null;
   }
   if (state.infoWindow) state.infoWindow.close();
+  if (state.heatmapOverlay) {
+    state.heatmapOverlay.setMap(null);
+    state.heatmapOverlay = null;
+  }
+  state.heatmapBuffer = null;
   for (const listener of state.mapListeners) google.maps.event.removeListener(listener);
   state.mapListeners = [];
   for (const nodeId of state.markerListeners.keys()) removeMarkerListener(nodeId);
@@ -180,6 +202,7 @@ function rebuildMap() {
   state.heatmapReady = false;
   state.map = createMap(center, zoom);
   attachMapLifecycleListeners(state.map);
+  installHeatmapOverlay();
   state.mapInitialPaintPending = false;
   state.infoWindow = createInfoWindow();
   renderMapData();
@@ -202,6 +225,9 @@ function applyTheme(mode) {
   document.documentElement.dataset.theme = resolved;
   localStorage.setItem("anm-theme", mode);
   updateThemeChrome();
+  if (state.heatmapOpacity === null) {
+    $("#heatmap-opacity").value = String(Math.round(HEATMAP_ALPHA[resolved] * 100));
+  }
   if (state.map && previousTheme !== resolved) rebuildMap();
 }
 
@@ -244,6 +270,9 @@ function attachMapLifecycleListeners(map) {
       return;
     }
     state.mapInteractionActive = false;
+    if (state.mapRevealRequested && !state.mapInitialPaintPending) {
+      updateMarkers(currentReadings());
+    }
     scheduleSurfaceUpdate();
     revealMapContent();
   }));
@@ -341,8 +370,40 @@ async function loadGoogleMaps(apiKey) {
 }
 
 function numericAverage(items, field) {
-  const values = items.map((item) => Number(item[field])).filter(Number.isFinite);
+  const values = items
+    .map((item) => item[field])
+    .filter((value) => value !== null && value !== undefined && value !== "")
+    .map(Number)
+    .filter(Number.isFinite);
   return values.length ? values.reduce((total, value) => total + value, 0) / values.length : null;
+}
+
+function referenceTime() {
+  return state.selectedTime === null ? Date.now() : state.selectedTime;
+}
+
+function nodeSelected(nodeId, fallback = null) {
+  if (state.nodeCategories.size === NODE_CATEGORY_OPTIONS.length) return true;
+  if (state.nodeCategories.size === 0) return false;
+  const reference = referenceTime();
+  let latest = null;
+  let latestTimestamp = -Infinity;
+  for (const reading of state.readings) {
+    if (reading.node_id !== nodeId) continue;
+    const timestamp = Date.parse(reading.ts);
+    if (Number.isFinite(timestamp) && timestamp <= reference && timestamp > latestTimestamp) {
+      latest = reading;
+      latestTimestamp = timestamp;
+    }
+  }
+  if (!latest) {
+    latest = fallback || state.readings.find((reading) => reading.node_id === nodeId) || null;
+  }
+  if (!latest) return false;
+  if (latest.sim === false) return state.nodeCategories.has("real");
+  if (latest.sim === true && latest.mode === "mobile") return state.nodeCategories.has("mobile");
+  if (latest.sim === true && latest.mode === "fixed") return state.nodeCategories.has("fixed");
+  return false;
 }
 
 function currentReadings(at = state.selectedTime) {
@@ -354,9 +415,7 @@ function currentReadings(at = state.selectedTime) {
     if (!previous || Date.parse(previous.ts) < ts) latest.set(reading.node_id, reading);
   }
   return [...latest.values()].filter((reading) => {
-    if (state.filter === "hero") return reading.node_id === "hero-01";
-    if (state.filter === "simulated") return Boolean(reading.sim);
-    return true;
+    return nodeSelected(reading.node_id, reading);
   });
 }
 
@@ -370,21 +429,67 @@ function formatTime(value) {
   return value ? BAKU_TIME.format(new Date(value)) : "—";
 }
 
+function relativeTime(value) {
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return "—";
+  const minutes = Math.round((referenceTime() - timestamp) / 60000);
+  if (minutes < 1) return "Just now";
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
+}
+
 function anomalyOf(reading) {
   return Boolean(reading.is_fault) || (reading.event_label && reading.event_label !== "Normal");
 }
 
 function displayLayer() {
   const noise = state.layer === "noise_idx";
-  const stops = COLOR_STOPS[state.layer];
+  const stops = COLOR_STOPS;
   $("#legend-title").textContent = noise ? "Noise level (dB)" : "Air quality (gas ratio)";
-  $("#legend-low").textContent = noise ? "Lower = quieter" : "Lower = worse";
-  $("#legend-high").textContent = noise ? "Higher = worse" : "Higher = better";
+  $("#legend-low").textContent = noise ? "25 dB · Lower = quieter" : "0.45 · Lower = worse";
+  $("#legend-high").textContent = noise ? "85 dB · Higher = worse" : "1.10 · Higher = better";
   $(".legend-gradient").style.background = `linear-gradient(90deg, ${stops
     .map((stop) => `${stop.color} ${stop.at * 100}%`)
     .join(", ")})`;
-  $("#kpi-air").textContent = formatValue(numericAverage(currentReadings(), "gas_ratio"), 2);
-  $("#kpi-noise").textContent = formatValue(numericAverage(currentReadings(), "noise_idx"));
+  updateKpis(currentReadings());
+}
+
+function updateKpis(readings) {
+  $("#kpi-nodes").textContent = String(readings.length);
+  for (const [field, valueId, trendId, digits, badDirection] of [
+    ["gas_ratio", "kpi-air", "kpi-air-trend", 2, -1],
+    ["noise_idx", "kpi-noise", "kpi-noise-trend", 1, 1],
+  ]) {
+    const average = numericAverage(readings, field);
+    $(`#${valueId}`).textContent = formatValue(average, digits);
+    const reference = referenceTime() - 60 * 60 * 1000;
+    const byNode = new Map();
+    for (const item of state.readings) {
+      if (!nodeSelected(item.node_id, item)) continue;
+      const timestamp = Date.parse(item.ts);
+      if (!Number.isFinite(timestamp) || timestamp < reference - 15 * 60 * 1000 || timestamp > reference + 15 * 60 * 1000) continue;
+      const previous = byNode.get(item.node_id);
+      if (!previous || Date.parse(previous.ts) < timestamp) byNode.set(item.node_id, item);
+    }
+    const prior = numericAverage([...byNode.values()], field);
+    const trend = $(`#${trendId}`);
+    trend.classList.remove("trend-good", "trend-bad");
+    if (average === null || prior === null) {
+      trend.textContent = "—";
+      trend.title = "No reading available near one hour ago";
+      trend.setAttribute("aria-label", "No reading available near one hour ago");
+      continue;
+    }
+    const delta = average - prior;
+    const direction = Math.abs(delta) < 0.005 ? "→" : delta > 0 ? "↑" : "↓";
+    const bad = Math.abs(delta) >= 0.005 && Math.sign(delta) === badDirection;
+    trend.textContent = direction;
+    trend.classList.add(bad ? "trend-bad" : "trend-good");
+    trend.title = `Change vs. about one hour ago: ${delta > 0 ? "+" : ""}${delta.toFixed(digits)}`;
+    trend.setAttribute("aria-label", `${bad ? "Worse" : "Better"} than about one hour ago`);
+  }
 }
 
 function updateKpiLayerEmphasis() {
@@ -393,31 +498,271 @@ function updateKpiLayerEmphasis() {
   });
 }
 
+function createSvgElement(tagName, attributes = {}) {
+  const element = document.createElementNS("http://www.w3.org/2000/svg", tagName);
+  for (const [name, value] of Object.entries(attributes)) {
+    element.setAttribute(name, String(value));
+  }
+  return element;
+}
+
+function appendMarkerGauge(svg, centerX, centerY, radius, textY) {
+  const circumference = Number((2 * Math.PI * radius).toFixed(2));
+  const dashLength = Number((circumference * 0.75).toFixed(2));
+  const transform = `rotate(135 ${centerX} ${centerY})`;
+  const dashArray = `${dashLength} ${circumference}`;
+  const circleAttributes = {
+    cx: centerX,
+    cy: centerY,
+    r: radius,
+    fill: "none",
+    "stroke-dasharray": dashArray,
+    transform,
+  };
+  svg.append(createSvgElement("circle", {
+    ...circleAttributes,
+    class: "marker-gauge-track",
+  }));
+  const arc = createSvgElement("circle", {
+    ...circleAttributes,
+    class: "marker-gauge-arc",
+    "data-gauge-length": dashLength,
+    "stroke-dashoffset": 0,
+    "stroke-linecap": "round",
+  });
+  svg.append(arc);
+  const offset = radius / Math.sqrt(2);
+  svg.append(createSvgElement("path", {
+    class: "marker-gauge-offline",
+    d: `M ${(centerX - offset).toFixed(2)} ${(centerY + offset).toFixed(2)} A ${radius} ${radius} 0 1 1 ${(centerX + offset).toFixed(2)} ${(centerY + offset).toFixed(2)}`,
+  }));
+  svg.append(createSvgElement("text", {
+    class: "marker-value",
+    x: centerX,
+    y: textY,
+    "text-anchor": "middle",
+    "dominant-baseline": "central",
+  }));
+}
+
+function fixedPinSvg() {
+  const { width, height } = MARKER_DIMENSIONS.fixed;
+  const svg = createSvgElement("svg", {
+    class: "marker-svg marker-svg-fixed",
+    viewBox: "0 0 40 48",
+    width,
+    height,
+    preserveAspectRatio: "xMidYMid meet",
+    "aria-hidden": "true",
+    focusable: "false",
+  });
+  svg.append(
+    createSvgElement("path", {
+      class: "marker-pin-shape",
+      d: "M 6.39 30.78 A 18 18 0 1 1 33.61 30.78 L 21.36 44.93 Q 20 46.5 18.64 44.93 Z",
+    }),
+    createSvgElement("path", {
+      class: "marker-pin-rim",
+      d: "M 8.8 20 Q 9.5 11 16.5 7.5 M 23.5 7.5 Q 30.5 11 31.2 20",
+    }),
+  );
+  appendMarkerGauge(svg, 20, 19, 12, 19);
+  return svg;
+}
+
+function mobilePinSvg() {
+  const { width, height } = MARKER_DIMENSIONS.mobile;
+  const svg = createSvgElement("svg", {
+    class: "marker-svg marker-svg-mobile",
+    viewBox: "0 0 40 48",
+    width,
+    height,
+    preserveAspectRatio: "xMidYMid meet",
+    "aria-hidden": "true",
+    focusable: "false",
+  });
+  svg.append(
+    createSvgElement("path", {
+      class: "marker-pin-shape",
+      d: "M 20 1.5 L 34 13 Q 38 17 35 21.5 L 22.2 44.8 Q 20 48 17.8 44.8 L 5 21.5 Q 2 17 6 13 Z",
+    }),
+    createSvgElement("path", {
+      class: "marker-pin-rim",
+      d: "M 8.4 12.5 L 17.2 4.6 M 31.6 12.5 L 22.8 4.6",
+    }),
+    createSvgElement("path", {
+      class: "marker-motion-wing",
+      d: "M 3.8 27 C -0.4 23 -0.4 17 3.8 12.5",
+    }),
+    createSvgElement("path", {
+      class: "marker-motion-wing",
+      d: "M 36.2 27 C 40.4 23 40.4 17 36.2 12.5",
+    }),
+  );
+  appendMarkerGauge(svg, 20, 19, 12, 19);
+  return svg;
+}
+
+function realPinSvg() {
+  const { width, height } = MARKER_DIMENSIONS.real;
+  const svg = createSvgElement("svg", {
+    class: "marker-svg marker-svg-real",
+    viewBox: "0 0 48 56",
+    width,
+    height,
+    preserveAspectRatio: "xMidYMid meet",
+    "aria-hidden": "true",
+    focusable: "false",
+  });
+  svg.append(
+    createSvgElement("path", {
+      class: "marker-pin-shape",
+      d: "M 24 2 L 39 8 L 46 22 L 43 36 L 24 54 L 5 36 L 2 22 L 9 8 Z",
+    }),
+    createSvgElement("path", {
+      class: "marker-pin-bezel",
+      d: "M 24 6 L 37 11 L 42 23 L 39 34 L 24 49 L 9 34 L 6 23 L 11 11 Z",
+    }),
+    createSvgElement("path", {
+      class: "marker-pin-rim",
+      d: "M 12 13 L 22 8 Q 24 7 26 8 L 36 13",
+    }),
+  );
+  appendMarkerGauge(svg, 24, 26, 13.5, 26);
+  svg.append(createSvgElement("circle", {
+    class: "marker-crown",
+    cx: 24,
+    cy: 7,
+    r: 2.6,
+  }));
+  return svg;
+}
+
 function markerContent(reading) {
   const root = document.createElement("div");
-  root.className = `marker${reading.sim ? " simulated" : ""}${anomalyOf(reading) ? " anomaly" : ""}`;
-  const label = document.createElement("span");
-  label.textContent = reading.node_id === "hero-01" ? "H" : reading.node_id.replace("sim-", "");
-  root.append(label);
+  root.className = "telemetry-marker";
+  root.append(fixedPinSvg(), mobilePinSvg(), realPinSvg());
+  const id = document.createElement("span");
+  id.className = "marker-id";
+  id.setAttribute("aria-hidden", "true");
+  id.textContent = reading.node_id;
+  root.append(id);
+  updateMarkerContent(root, reading);
   return root;
 }
 
-function infoContent(reading) {
+function updateMarkerContent(content, reading) {
+  const age = referenceTime() - Date.parse(reading.ts);
+  const offline = Number.isFinite(age) && age > OFFLINE_AFTER_MS;
+  const isFault = Boolean(reading.is_fault) || reading.severity === "high";
+  const reference = referenceTime();
+  const activeAlert = state.events.some((event) => {
+    if (event.node_id !== reading.node_id) return false;
+    const start = Date.parse(event.start_ts || eventTime(event));
+    const end = Date.parse(event.end_ts || eventTime(event));
+    return Number.isFinite(start) && Number.isFinite(end)
+      && start <= reference && end <= reference
+      && reference - end <= ACTIVE_EVENT_WINDOW_MS;
+  });
+  const status = isFault ? "fault"
+    : offline ? "offline"
+      : activeAlert ? "fault"
+        : anomalyOf(reading) ? "warning" : "ok";
+  const type = reading.sim === false ? "real" : reading.mode === "mobile" ? "mobile" : "fixed";
+  const selected = state.activePopup && state.activePopup.nodeId === reading.node_id;
+  content.className = `telemetry-marker marker-${type} status-${status}${isFault || activeAlert ? " faulty" : ""}${selected ? " marker-selected" : ""}`;
+  content.title = `${reading.node_id} · ${state.layer === "gas_ratio" ? "Air" : "Noise"} ${formatValue(reading[state.layer], state.layer === "gas_ratio" ? 2 : 1)}`;
+  const value = formatValue(reading[state.layer], state.layer === "gas_ratio" ? 2 : 1);
+  content.querySelectorAll(".marker-value").forEach((label) => {
+    label.textContent = value;
+  });
+  const anchor = HEATMAP_ANCHORS[state.layer];
+  const readingValue = Number(reading[state.layer]);
+  const fraction = Number.isFinite(readingValue)
+    ? Math.max(0, Math.min(1, (readingValue - anchor.min) / (anchor.max - anchor.min)))
+    : 0;
+  content.querySelectorAll(".marker-gauge-arc").forEach((arc) => {
+    const length = Number(arc.dataset.gaugeLength);
+    arc.setAttribute("stroke-dashoffset", (length * (1 - fraction)).toFixed(2));
+  });
+}
+
+function sparkline(reading) {
+  const points = state.readings
+    .filter((item) => item.node_id === reading.node_id && Date.parse(item.ts) >= referenceTime() - 24 * 60 * 60 * 1000)
+    .sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts))
+    .map((item) => item[state.layer])
+    .filter((value) => value !== null && value !== undefined && Number.isFinite(Number(value)))
+    .map(Number);
+  const width = 216;
+  const height = 32;
+  const min = Math.min(...points);
+  const max = Math.max(...points);
+  const range = max - min || 1;
+  const coordinates = points.map((value, index) => {
+    const x = points.length < 2 ? width / 2 : (index / (points.length - 1)) * width;
+    const y = height - ((value - min) / range) * (height - 4) - 2;
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", `24 hour ${state.layer === "gas_ratio" ? "air ratio" : "noise level"} trend`);
+  const polyline = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+  polyline.setAttribute("points", coordinates.join(" "));
+  polyline.setAttribute("fill", "none");
+  polyline.setAttribute("stroke", "currentColor");
+  polyline.setAttribute("stroke-width", "2");
+  svg.append(polyline);
+  return svg;
+}
+
+function infoContent(reading, source = "reading") {
   const card = document.createElement("div");
   card.className = "info-card";
   const title = document.createElement("div");
   title.className = "info-card-title";
-  title.textContent = `${reading.node_id}${anomalyOf(reading) ? " · Alert" : ""}`;
+  const age = referenceTime() - Date.parse(reading.ts);
+  const isFault = Boolean(reading.is_fault) || reading.severity === "high";
+  const statusKind = isFault ? "fault"
+    : Number.isFinite(age) && age > OFFLINE_AFTER_MS ? "offline"
+      : anomalyOf(reading) ? "warning" : "ok";
+  const statusLabel = statusKind === "fault" ? "Fault"
+    : statusKind === "offline" ? "Offline"
+      : statusKind === "warning" ? "Warning" : "OK";
+  const heading = document.createElement("div");
+  heading.className = "info-card-heading";
+  const nodeLabel = document.createElement("strong");
+  nodeLabel.textContent = reading.node_id;
+  const status = document.createElement("span");
+  status.className = `info-card-status status-${statusKind}`;
+  status.textContent = statusLabel;
+  heading.append(nodeLabel, status);
+  const closeButton = document.createElement("button");
+  closeButton.type = "button";
+  closeButton.className = "info-card-close";
+  closeButton.setAttribute("aria-label", `Close ${reading.node_id} details`);
+  closeButton.title = "Close details";
+  closeButton.textContent = "×";
+  closeButton.addEventListener("click", (event) => {
+    event.stopPropagation();
+    closeInfoWindow();
+  });
+  title.append(heading, closeButton);
   card.append(title);
   const grid = document.createElement("div");
   grid.className = "info-card-grid";
+  const fallback = reading.location_source === "configured_fallback" || state.locationSources.get(reading.node_id) === "configured_fallback";
+  const onset = source === "event" ? "Onset " : "";
   const fields = [
-    ["Air ratio", formatValue(reading.gas_ratio, 2)],
-    ["Noise", `${formatValue(reading.noise_idx)} dB`],
-    ["Temperature", `${formatValue(reading.temp)} °C`],
-    ["Humidity", `${formatValue(reading.rh)}%`],
+    [source === "event" ? "Onset air ratio" : state.layer === "gas_ratio" ? "Current air ratio" : "Air ratio", formatValue(reading.gas_ratio, 2)],
+    [source === "event" ? "Onset noise" : state.layer === "noise_idx" ? "Current noise" : "Noise", `${formatValue(reading.noise_idx)} dB`],
+    ["Mode", reading.mode === "mobile" ? "Mobile" : reading.mode === "fixed" ? "Fixed" : "—"],
+    ["Location", fallback ? "Configured fallback (campus)" : reading.location_source === "gps" ? "Live GPS" : source === "event" ? "Event location" : "—"],
+    ["Source", reading.sim ? "Simulated" : "Hardware"],
     ["Updated", formatTime(reading.ts)],
-    ["Status", reading.is_fault ? "Sensor fault" : (reading.event_label || "Normal")],
+    [`${onset}Temperature`, reading.temp === null || reading.temp === undefined ? "—" : `${formatValue(reading.temp)} °C`],
+    [`${onset}Humidity`, reading.rh === null || reading.rh === undefined ? "—" : `${formatValue(reading.rh)}%`],
   ];
   for (const [label, value] of fields) {
     const cell = document.createElement("div");
@@ -430,6 +775,21 @@ function infoContent(reading) {
     grid.append(cell);
   }
   card.append(grid);
+  card.append(sparkline(reading));
+  const eventsLink = document.createElement("button");
+  eventsLink.type = "button";
+  eventsLink.className = "info-events-link";
+  eventsLink.textContent = "View events";
+  eventsLink.addEventListener("click", () => {
+    setEventsOpen(true);
+    document.querySelectorAll(".event-filter").forEach((button) => {
+      button.setAttribute("aria-pressed", String(button.dataset.eventFilter === "all"));
+      button.classList.toggle("is-selected", button.dataset.eventFilter === "all");
+    });
+    state.eventFilter = "all";
+    renderLog();
+  });
+  card.append(eventsLink);
   return card;
 }
 
@@ -504,7 +864,12 @@ function animateMarker(marker, nodeId, target) {
 }
 
 function fitInitialMapBounds(readings) {
-  if (!state.map || state.initialBoundsFitted || state.initialBoundsFitScheduled) return;
+  if (
+    !state.map
+    || !state.historyLoaded
+    || state.initialBoundsFitted
+    || state.initialBoundsFitScheduled
+  ) return;
   const points = readings.filter(hasMapPosition);
   if (!points.length) return;
   const bounds = new google.maps.LatLngBounds();
@@ -525,13 +890,13 @@ function fitInitialMapBounds(readings) {
       }
       const map = state.map;
       state.mapInteractionActive = true;
-      map.setOptions({ maxZoom: 14 });
+      map.setOptions({ maxZoom: INITIAL_FIT_MAX_ZOOM });
       google.maps.event.addListenerOnce(map, "idle", () => {
         if (state.map !== map) return;
-        if (map.getZoom() > 14) map.setZoom(14);
+        if (map.getZoom() > INITIAL_FIT_MAX_ZOOM) map.setZoom(INITIAL_FIT_MAX_ZOOM);
         map.setOptions({ maxZoom: undefined });
       });
-      map.fitBounds(bounds, { top: 80, right: 80, bottom: 120, left: 80 });
+      map.fitBounds(bounds, { top: 56, right: 56, bottom: 108, left: 56 });
       state.initialBoundsFitted = true;
       state.initialBoundsFitScheduled = false;
     });
@@ -541,34 +906,75 @@ function fitInitialMapBounds(readings) {
 }
 
 function createInfoWindow() {
-  const infoWindow = new state.InfoWindow({ maxWidth: 280 });
+  const infoWindow = new state.InfoWindow({
+    maxWidth: 280,
+    headerDisabled: true,
+    pixelOffset: new google.maps.Size(0, -8),
+  });
   state.mapListeners.push(infoWindow.addListener("closeclick", () => {
-    state.activePopup = null;
+    clearActivePopup();
   }));
   return infoWindow;
 }
 
+function setMarkerSelected(nodeId, selected) {
+  const marker = state.markers.get(nodeId);
+  if (!marker) return;
+  marker.content.classList.toggle("marker-selected", selected);
+  marker.zIndex = selected || marker.content.matches(":hover") ? 1000 : 1;
+}
+
+function clearActivePopup() {
+  if (state.activePopup) setMarkerSelected(state.activePopup.nodeId, false);
+  state.activePopup = null;
+}
+
+function closeInfoWindow() {
+  if (state.infoWindow) state.infoWindow.close();
+  clearActivePopup();
+}
+
 function openInfoWindow(reading, marker = state.markers.get(reading.node_id), source = "reading") {
   if (!marker || !state.infoWindow) return;
+  if (state.activePopup && state.activePopup.nodeId !== reading.node_id) {
+    setMarkerSelected(state.activePopup.nodeId, false);
+  }
   state.activePopup = { nodeId: reading.node_id, reading, source };
-  state.infoWindow.setContent(infoContent(reading));
+  setMarkerSelected(reading.node_id, true);
+  state.infoWindow.setContent(infoContent(reading, source));
   state.infoWindow.open({ map: state.map, anchor: marker });
 }
 
 function removeMarkerListener(nodeId) {
   const listener = state.markerListeners.get(nodeId);
-  if (listener) google.maps.event.removeListener(listener);
+  if (listener) listener.marker.removeEventListener("gmp-click", listener.handler);
   state.markerListeners.delete(nodeId);
 }
 
+function addMarkerClickListener(nodeId, marker, callback) {
+  const handler = () => callback();
+  marker.addEventListener("gmp-click", handler);
+  state.markerListeners.set(nodeId, { marker, handler });
+}
+
+function addMarkerPresentationListeners(marker, nodeId) {
+  const setEmphasis = (emphasized) => {
+    const selected = state.activePopup && state.activePopup.nodeId === nodeId;
+    marker.zIndex = emphasized || selected ? 1000 : 1;
+  };
+  marker.content.addEventListener("pointerenter", () => setEmphasis(true));
+  marker.content.addEventListener("pointerleave", () => setEmphasis(false));
+  marker.content.addEventListener("focusin", () => setEmphasis(true));
+  marker.content.addEventListener("focusout", () => setEmphasis(false));
+}
+
 function updateMarkers(readings, animateMobile = false) {
+  const positions = spreadMarkerPositions(readings);
   const visible = new Set();
   for (const reading of readings) {
-    const lat = Number(reading.lat);
-    const lng = Number(reading.lon);
     if (!hasMapPosition(reading)) continue;
     visible.add(reading.node_id);
-    const position = { lat, lng };
+    const position = positions.get(reading.node_id);
     let marker = state.markers.get(reading.node_id);
     if (!marker) {
       marker = new state.AdvancedMarkerElement({
@@ -576,11 +982,14 @@ function updateMarkers(readings, animateMobile = false) {
         position,
         title: reading.node_id,
         content: markerContent(reading),
+        gmpClickable: true,
       });
-      state.markerListeners.set(reading.node_id, marker.addListener("click", () => {
+      marker.zIndex = state.activePopup && state.activePopup.nodeId === reading.node_id ? 1000 : 1;
+      addMarkerPresentationListeners(marker, reading.node_id);
+      addMarkerClickListener(reading.node_id, marker, () => {
         const latest = currentReadings().find((item) => item.node_id === reading.node_id) || reading;
         openInfoWindow(latest, marker);
-      }));
+      });
       state.markers.set(reading.node_id, marker);
       state.markerTargets.set(reading.node_id, position);
     } else {
@@ -598,12 +1007,15 @@ function updateMarkers(readings, animateMobile = false) {
         marker.position = position;
       }
       state.markerTargets.set(reading.node_id, position);
-      marker.content = markerContent(reading);
+      updateMarkerContent(marker.content, reading);
+      const selected = state.activePopup && state.activePopup.nodeId === reading.node_id;
+      marker.zIndex = selected || marker.content.matches(":hover") ? 1000 : 1;
     }
     marker.title = `${reading.node_id}${anomalyOf(reading) ? " · Alert" : ""}`;
   }
   for (const [nodeId, marker] of state.markers) {
     if (!visible.has(nodeId)) {
+      if (state.activePopup && state.activePopup.nodeId === nodeId) closeInfoWindow();
       cancelMarkerAnimation(nodeId);
       state.markerTargets.delete(nodeId);
       removeMarkerListener(nodeId);
@@ -616,6 +1028,72 @@ function updateMarkers(readings, animateMobile = false) {
   if (visible.size) markStartup("markers-drawn");
 }
 
+function spreadMarkerPositions(readings) {
+  const positioned = readings
+    .filter(hasMapPosition)
+    .slice()
+    .sort((a, b) => a.node_id.localeCompare(b.node_id));
+  const positions = new Map();
+  const projection = state.map && state.map.getProjection();
+  const zoom = state.map && Number.isFinite(state.map.getZoom()) ? state.map.getZoom() : 14;
+  const scale = 2 ** zoom;
+  if (!projection || !projection.fromLatLngToPoint || !projection.fromPointToLatLng) {
+    for (const reading of positioned) {
+      positions.set(reading.node_id, { lat: Number(reading.lat), lng: Number(reading.lon) });
+    }
+    return positions;
+  }
+
+  const placed = [];
+  const overlaps = (point, dimensions, other) => {
+    const left = point.x - dimensions.width / 2;
+    const right = point.x + dimensions.width / 2;
+    const top = point.y - dimensions.height;
+    const bottom = point.y;
+    const otherLeft = other.point.x - other.dimensions.width / 2;
+    const otherRight = other.point.x + other.dimensions.width / 2;
+    const otherTop = other.point.y - other.dimensions.height;
+    const otherBottom = other.point.y;
+    return left < otherRight && right > otherLeft && top < otherBottom && bottom > otherTop;
+  };
+
+  positioned.forEach((reading, index) => {
+    const original = projection.fromLatLngToPoint({
+      lat: Number(reading.lat),
+      lng: Number(reading.lon),
+    });
+    const dimensions = reading.sim === false
+      ? MARKER_DIMENSIONS.real
+      : reading.mode === "mobile" ? MARKER_DIMENSIONS.mobile : MARKER_DIMENSIONS.fixed;
+    const point = { x: original.x * scale, y: original.y * scale };
+    let separated = point;
+    if (placed.some((other) => overlaps(point, dimensions, other))) {
+      let found = false;
+      for (let radius = 4; radius <= 200 && !found; radius += 4) {
+        for (let direction = 0; direction < 16; direction += 1) {
+          const angle = (2 * Math.PI * direction) / 16 + (index % 16) * 0.03;
+          const candidate = {
+            x: point.x + Math.cos(angle) * radius,
+            y: point.y + Math.sin(angle) * radius,
+          };
+          if (!placed.some((other) => overlaps(candidate, dimensions, other))) {
+            separated = candidate;
+            found = true;
+            break;
+          }
+        }
+      }
+    }
+    const latLng = projection.fromPointToLatLng(new google.maps.Point(
+      separated.x / scale,
+      separated.y / scale,
+    ));
+    positions.set(reading.node_id, { lat: latLng.lat(), lng: latLng.lng() });
+    placed.push({ point: separated, dimensions });
+  });
+  return positions;
+}
+
 function removeTrails() {
   for (const trail of state.trails) trail.setMap(null);
   state.trails = [];
@@ -623,10 +1101,11 @@ function removeTrails() {
 
 function updateTrails() {
   removeTrails();
-  const points = [];
+  const tracks = new Map();
+  const cutoff = referenceTime() - TRAIL_WINDOW_MS;
   for (const reading of state.readings) {
     if (
-      reading.node_id !== "hero-01"
+      !nodeSelected(reading.node_id, reading)
       || reading.mode !== "mobile"
       || reading.fix !== true
       || reading.lat === null
@@ -640,114 +1119,180 @@ function updateTrails() {
     const lng = Number(reading.lon);
     const ts = Date.parse(reading.ts);
     if (!Number.isFinite(lat) || !Number.isFinite(lng) || !Number.isFinite(ts)) continue;
-    if (state.selectedTime !== null && ts > state.selectedTime) continue;
+    if (ts < cutoff || ts > referenceTime()) continue;
     const value = Number(reading[state.layer]);
-    points.push({ lat, lng, ts, value });
+    if (!tracks.has(reading.node_id)) tracks.set(reading.node_id, []);
+    tracks.get(reading.node_id).push({ lat, lng, ts, value });
   }
-  points.sort((a, b) => a.ts - b.ts);
-  for (let index = 1; index < points.length; index += 1) {
-    const previous = points[index - 1];
-    const current = points[index];
-    if (current.ts - previous.ts > 5 * 60 * 1000) continue;
-    const value = (previous.value + current.value) / 2;
-    if (!Number.isFinite(value)) continue;
-    const segment = new google.maps.Polyline({
-      map: state.map,
-      path: [{ lat: previous.lat, lng: previous.lng }, { lat: current.lat, lng: current.lng }],
-      strokeColor: channelColor(value),
-      strokeOpacity: 0.75,
-      strokeWeight: 4,
-      clickable: false,
-    });
-    state.trails.push(segment);
+  for (const points of tracks.values()) {
+    points.sort((a, b) => a.ts - b.ts);
+    const sampled = [];
+    for (const point of points) {
+      if (!sampled.length || point.ts - sampled[sampled.length - 1].ts >= TRAIL_SAMPLE_INTERVAL_MS) {
+        sampled.push(point);
+      }
+    }
+    if (points.length > 1 && sampled[sampled.length - 1] !== points[points.length - 1]) {
+      sampled.push(points[points.length - 1]);
+    }
+    for (let index = 1; index < sampled.length; index += 1) {
+      const previous = sampled[index - 1];
+      const current = sampled[index];
+      if (current.ts - previous.ts > 5 * 60 * 1000) continue;
+      const value = (previous.value + current.value) / 2;
+      if (!Number.isFinite(value)) continue;
+      const segment = new google.maps.Polyline({
+        map: state.map,
+        path: [{ lat: previous.lat, lng: previous.lng }, { lat: current.lat, lng: current.lng }],
+        strokeColor: channelColor(value),
+        strokeOpacity: 0.55,
+        strokeWeight: 3,
+        clickable: false,
+      });
+      state.trails.push(segment);
+    }
   }
 }
 
 function channelColor(value) {
-  const normalized = state.layer === "noise_idx"
-    ? Math.max(0, Math.min(1, (value - 25) / 60))
-    : Math.max(0, Math.min(1, (value - 0.45) / 0.55));
-  let color = COLOR_STOPS[state.layer][0].color;
-  for (const stop of COLOR_STOPS[state.layer]) {
-    if (normalized < stop.at) break;
-    color = stop.color;
+  const anchors = HEATMAP_ANCHORS[state.layer];
+  const normalized = Math.max(0, Math.min(1, (value - anchors.min) / (anchors.max - anchors.min)));
+  const stops = COLOR_STOPS;
+  for (let index = 1; index < stops.length; index += 1) {
+    if (normalized > stops[index].at) continue;
+    const start = stops[index - 1];
+    const end = stops[index];
+    const fraction = (normalized - start.at) / Math.max(end.at - start.at, 0.0001);
+    const channels = [1, 3, 5].map((offset) => {
+      const from = parseInt(start.color.slice(offset, offset + 2), 16);
+      const to = parseInt(end.color.slice(offset, offset + 2), 16);
+      return Math.round(from + (to - from) * fraction).toString(16).padStart(2, "0");
+    });
+    return `#${channels.join("")}`;
   }
-  return color;
+  return stops[stops.length - 1].color;
 }
 
-function updateSurface(readings) {
-  state.map.data.forEach((feature) => state.map.data.remove(feature));
+function installHeatmapOverlay() {
+  if (!state.map || !google.maps.OverlayView) return;
+  const overlay = new google.maps.OverlayView();
+  let canvas = null;
+  let drawTimer = null;
+  let lastDrawAt = 0;
+  overlay.onAdd = () => {
+    canvas = document.createElement("canvas");
+    canvas.className = "heatmap-canvas";
+    canvas.setAttribute("aria-hidden", "true");
+    canvas.style.position = "absolute";
+    canvas.style.pointerEvents = "none";
+    canvas.style.filter = "blur(10px)";
+    overlay.getPanes().overlayLayer.append(canvas);
+  };
+  overlay.draw = () => {
+    if (!canvas || drawTimer !== null) return;
+    const delay = Math.max(0, 100 - (performance.now() - lastDrawAt));
+    drawTimer = window.setTimeout(() => {
+      drawTimer = null;
+      if (!canvas) return;
+      drawHeatmapCanvas(overlay, canvas, currentReadings());
+      lastDrawAt = performance.now();
+    }, delay);
+  };
+  overlay.onRemove = () => {
+    if (drawTimer !== null) window.clearTimeout(drawTimer);
+    drawTimer = null;
+    if (canvas) canvas.remove();
+    canvas = null;
+  };
+  overlay.setMap(state.map);
+  state.heatmapOverlay = overlay;
+}
+
+function drawHeatmapCanvas(overlay, canvas, readings) {
+  const drawId = state.heatmapDrawCount;
+  state.heatmapDrawCount += 1;
+  const drawStart = `anm:heatmap-canvas-start:${drawId}`;
+  const drawEnd = `anm:heatmap-canvas-end:${drawId}`;
+  performance.mark(drawStart);
+  const width = Math.max(1, $("#map").clientWidth);
+  const height = Math.max(1, $("#map").clientHeight);
+  const scale = 0.5;
+  const drawWidth = Math.max(1, Math.ceil(width * scale));
+  const drawHeight = Math.max(1, Math.ceil(height * scale));
+  if (canvas.width !== drawWidth || canvas.height !== drawHeight) {
+    canvas.width = drawWidth;
+    canvas.height = drawHeight;
+  }
+  canvas.style.width = `${width}px`;
+  canvas.style.height = `${height}px`;
+  canvas.style.left = `${-width / 2}px`;
+  canvas.style.top = `${-height / 2}px`;
+  const context = canvas.getContext("2d");
+  context.clearRect(0, 0, drawWidth, drawHeight);
   const samples = readings
-    .filter((reading) => (
-      hasMapPosition(reading)
-      && reading[state.layer] !== null
-      && reading[state.layer] !== undefined
-    ))
+    .filter((reading) => hasMapPosition(reading) && reading[state.layer] !== null && reading[state.layer] !== undefined)
     .map((reading) => ({
       lat: Number(reading.lat),
       lng: Number(reading.lon),
       value: Number(reading[state.layer]),
     }))
     .filter((item) => Number.isFinite(item.lat) && Number.isFinite(item.lng) && Number.isFinite(item.value));
-  if (!samples.length) {
-    state.heatmapReady = true;
-    markStartup("heatmap-drawn");
-    revealMapContent();
-    return;
-  }
-
-  const cellMeters = 75;
-  const latitudeStep = cellMeters / 111320;
-  const longitudeStep = cellMeters / (111320 * Math.cos(samples[0].lat * Math.PI / 180));
-  const bounds = {
-    minLat: Math.min(...samples.map((sample) => sample.lat)) - 650 / 111320,
-    maxLat: Math.max(...samples.map((sample) => sample.lat)) + 650 / 111320,
-    minLng: Math.min(...samples.map((sample) => sample.lng)) - 650 / (111320 * Math.cos(samples[0].lat * Math.PI / 180)),
-    maxLng: Math.max(...samples.map((sample) => sample.lng)) + 650 / (111320 * Math.cos(samples[0].lat * Math.PI / 180)),
-  };
-  const features = [];
-  for (let lat = bounds.minLat; lat < bounds.maxLat; lat += latitudeStep) {
-    for (let lng = bounds.minLng; lng < bounds.maxLng; lng += longitudeStep) {
-      const center = { lat: lat + latitudeStep / 2, lng: lng + longitudeStep / 2 };
-      let weighted = 0;
-      let totalWeight = 0;
-      for (const sample of samples) {
-        const dy = (sample.lat - center.lat) * 111320;
-        const dx = (sample.lng - center.lng) * 111320 * Math.cos(center.lat * Math.PI / 180);
-        const distance = Math.hypot(dx, dy);
-        if (distance > 650) continue;
-        const weight = 1 / Math.max(distance * distance, 1);
-        weighted += (state.layer === "noise_idx" ? 10 ** (sample.value / 10) : sample.value) * weight;
-        totalWeight += weight;
-      }
-      if (!totalWeight) continue;
-      const interpolated = weighted / totalWeight;
-      const value = state.layer === "noise_idx" ? 10 * Math.log10(interpolated) : interpolated;
-      features.push({
-        type: "Feature",
-        properties: { color: channelColor(value) },
-        geometry: {
-          type: "Polygon",
-          coordinates: [[
-            [lng, lat],
-            [lng + longitudeStep, lat],
-            [lng + longitudeStep, lat + latitudeStep],
-            [lng, lat + latitudeStep],
-            [lng, lat],
-          ]],
-        },
-      });
+  if (samples.length) {
+    const projection = overlay.getProjection();
+    const zoom = state.map.getZoom() || 13;
+    const points = samples.map((sample) => {
+      const pixel = projection.fromLatLngToDivPixel(new google.maps.LatLng(sample.lat, sample.lng));
+      return {
+        x: (pixel.x + width / 2) * scale,
+        y: (pixel.y + height / 2) * scale,
+        value: state.layer === "noise_idx" ? 10 ** (sample.value / 10) : sample.value,
+        metersPerPixel: 156543.03392 * Math.cos(sample.lat * Math.PI / 180) / (2 ** zoom) / scale,
+        lat: sample.lat,
+      };
+    });
+    if (!state.heatmapBuffer) state.heatmapBuffer = document.createElement("canvas");
+    const offscreen = state.heatmapBuffer;
+    if (offscreen.width !== drawWidth || offscreen.height !== drawHeight) {
+      offscreen.width = drawWidth;
+      offscreen.height = drawHeight;
     }
+    const draw = offscreen.getContext("2d");
+    draw.clearRect(0, 0, drawWidth, drawHeight);
+    const step = 10;
+    for (let y = -step; y < drawHeight + step; y += step) {
+      for (let x = -step; x < drawWidth + step; x += step) {
+        let weighted = 0;
+        let totalWeight = 0;
+        let nearest = Infinity;
+        for (const point of points) {
+          const distance = Math.hypot(point.x - x, point.y - y);
+          const meters = distance * point.metersPerPixel;
+          if (meters > 650) continue;
+          nearest = Math.min(nearest, meters);
+          const weight = 1 / Math.max(meters * meters, 1);
+          weighted += point.value * weight;
+          totalWeight += weight;
+        }
+        if (!totalWeight) continue;
+        const combined = weighted / totalWeight;
+        const value = state.layer === "noise_idx" ? 10 * Math.log10(combined) : combined;
+        draw.globalAlpha = Math.max(0, Math.min(1, (650 - nearest) / 180));
+        draw.fillStyle = channelColor(value);
+        draw.fillRect(x, y, step + 1, step + 1);
+      }
+    }
+    context.save();
+    context.globalAlpha = state.heatmapOpacity === null
+      ? HEATMAP_ALPHA[state.resolvedTheme]
+      : state.heatmapOpacity;
+    context.drawImage(offscreen, 0, 0);
+    context.restore();
   }
-  if (features.length) state.map.data.addGeoJson({ type: "FeatureCollection", features });
-  state.map.data.setStyle((feature) => ({
-    fillColor: feature.getProperty("color"),
-    fillOpacity: 0.23,
-    strokeColor: feature.getProperty("color"),
-    strokeOpacity: 0.12,
-    strokeWeight: 0.5,
-    clickable: false,
-  }));
+  canvas.style.opacity = "0.72";
+  canvas.style.transition = "opacity 180ms ease";
+  requestAnimationFrame(() => { canvas.style.opacity = "1"; });
+  performance.mark(drawEnd);
+  performance.measure(`anm:local:heatmap-canvas:${drawId}`, drawStart, drawEnd);
   state.heatmapReady = true;
   markStartup("heatmap-drawn");
   revealMapContent();
@@ -774,25 +1319,19 @@ function scheduleSurfaceUpdate() {
     ) {
       return;
     }
-    updateSurface(currentReadings());
+    if (state.heatmapOverlay) state.heatmapOverlay.draw();
   });
-}
-
-function updateSummary(readings) {
-  $("#kpi-nodes").textContent = String(readings.length);
-  $("#kpi-air").textContent = formatValue(numericAverage(readings, "gas_ratio"), 2);
-  $("#kpi-noise").textContent = formatValue(numericAverage(readings, "noise_idx"));
 }
 
 function renderMapData(animateMobile = false) {
   const readings = currentReadings();
   if (!state.map || !state.AdvancedMarkerElement || !state.mapRevealRequested) {
-    updateSummary(readings);
+    updateKpis(readings);
     displayLayer();
     return;
   }
   if (state.mapInitialPaintPending) {
-    updateSummary(readings);
+    updateKpis(readings);
     displayLayer();
     return;
   }
@@ -800,8 +1339,9 @@ function renderMapData(animateMobile = false) {
   fitInitialMapBounds(readings);
   updateTrails();
   scheduleSurfaceUpdate();
-  updateSummary(readings);
+  updateKpis(readings);
   displayLayer();
+  renderLog();
 }
 
 function eventTime(event) {
@@ -810,62 +1350,144 @@ function eventTime(event) {
 
 function renderLog() {
   const list = $("#log-list");
-  const events = [...state.events].sort((a, b) => Date.parse(eventTime(b)) - Date.parse(eventTime(a)));
-  $("#event-count").textContent = String(events.length);
-  $("#header-event-count").textContent = String(events.length);
+  const previousScrollTop = list.scrollTop;
+  const reference = referenceTime();
+  const visibleEpisodes = state.events.filter((event) => (
+    nodeSelected(event.node_id, event) && Date.parse(event.start_ts || eventTime(event)) <= reference
+  ));
+  const activeCount = visibleEpisodes.filter((event) => {
+    const start = Date.parse(event.start_ts || eventTime(event));
+    const end = Date.parse(event.end_ts || eventTime(event));
+    return Number.isFinite(start) && Number.isFinite(end)
+      && start <= reference && end <= reference
+      && reference - end <= ACTIVE_EVENT_WINDOW_MS;
+  }).length;
+  $("#header-event-count").textContent = String(activeCount);
+  $("#header-event-count").classList.toggle("has-active", activeCount > 0);
+  const alertSummary = `${activeCount} active alerts · ${visibleEpisodes.length} events in 24 h`;
+  $("#events-toggle").title = alertSummary;
+  $("#events-toggle").setAttribute("aria-label", alertSummary);
+  $("#event-count").textContent = `${visibleEpisodes.length} total (24 h)`;
+  const events = [...state.events]
+    .filter((event) => Date.parse(event.start_ts || eventTime(event)) <= reference)
+    .filter((event) => nodeSelected(event.node_id, event))
+    .filter((event) => state.eventFilter === "all"
+      || (state.eventFilter === "faults"
+        ? event.severity === "high" || event.is_fault
+        : event.severity !== "high" && !event.is_fault))
+    .sort((a, b) => Date.parse(eventTime(b)) - Date.parse(eventTime(a)));
   list.replaceChildren();
   if (!events.length) {
     const empty = document.createElement("div");
     empty.className = "empty-log";
-    empty.textContent = "No events or faults recorded in the last 24 hours.";
+    empty.textContent = "No events in this range";
     list.append(empty);
+    list.scrollTop = previousScrollTop;
+    renderEventTicks();
     return;
   }
-  for (const event of events.slice(0, 100)) {
-    const item = document.createElement("button");
-    item.type = "button";
-    item.className = "log-item";
-    const mark = document.createElement("span");
-    mark.className = `event-mark${event.severity === "high" ? " fault" : ""}`;
-    const copy = document.createElement("span");
-    copy.className = "event-copy";
+  const groups = new Map();
+  for (const event of events) {
+    const key = `${event.node_id}\u0000${event.event_label || "Environmental alert"}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(event);
+  }
+  for (const group of [...groups.values()].slice(0, 100)) {
+    const first = group[0];
+    const details = document.createElement("details");
+    details.className = `event-group severity-${first.severity || "info"}`;
+    const summary = document.createElement("summary");
     const meta = document.createElement("span");
     meta.className = "event-meta";
-    const time = document.createElement("span");
-    time.textContent = formatTime(eventTime(event));
-    const severity = document.createElement("span");
-    severity.textContent = event.severity === "high" ? "FAULT" : "EVENT";
-    meta.append(time, severity);
+    const time = document.createElement("time");
+    time.textContent = relativeTime(eventTime(first));
+    time.title = BAKU_REPLAY_TIME.format(new Date(eventTime(first)));
+    const badge = document.createElement("span");
+    badge.className = "event-type";
+    badge.textContent = first.severity === "high" ? "FAULT" : "EVENT";
+    meta.append(time, badge);
     const title = document.createElement("span");
     title.className = "event-title";
-    title.textContent = event.event_label || "Environmental alert";
-    const node = document.createElement("span");
-    node.className = "event-node";
-    node.textContent = `${event.node_id}${event.sim ? " · Simulated" : ""}`;
-    copy.append(meta, title, node);
-    item.append(mark, copy);
-    item.addEventListener("click", () => focusEvent(event));
-    list.append(item);
+    title.textContent = `${first.event_label || "Environmental alert"} · ${first.node_id}${group.length > 1 ? ` ×${group.length}` : ""}`;
+    summary.append(meta, title);
+    summary.addEventListener("click", () => focusEvent(first));
+    details.append(summary);
+    for (const event of group) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "log-item event-episode";
+      row.setAttribute("aria-label", `View ${event.event_label || "event"} from ${event.node_id} at ${formatTime(eventTime(event))}`);
+      const onset = document.createElement("span");
+      onset.className = "event-onset";
+      onset.textContent = `${formatTime(eventTime(event))} · Air ${formatValue(event.gas_ratio, 2)} · Noise ${formatValue(event.noise_idx)} dB · Temp ${formatValue(event.temp)} °C · RH ${formatValue(event.rh)}%`;
+      const simulated = document.createElement("span");
+      simulated.className = "sim-badge";
+      simulated.textContent = event.sim ? "Simulated" : "Hardware";
+      row.append(onset, simulated);
+      row.addEventListener("click", () => focusEvent(event));
+      details.append(row);
+    }
+    list.append(details);
+  }
+  list.style.contentVisibility = events.length > 30 ? "auto" : "visible";
+  list.scrollTop = previousScrollTop;
+  renderEventTicks();
+}
+
+function renderEventTicks() {
+  const ticks = $("#event-ticks");
+  if (!ticks || !Number.isFinite(state.historyStart) || !Number.isFinite(state.historyEnd)) return;
+  ticks.replaceChildren();
+  const span = state.historyEnd - state.historyStart;
+  if (span <= 0) return;
+  for (const event of state.events) {
+    if (!nodeSelected(event.node_id, event)) continue;
+    const timestamp = Date.parse(event.start_ts || eventTime(event));
+    if (!Number.isFinite(timestamp) || timestamp < state.historyStart || timestamp > state.historyEnd) continue;
+    const tick = document.createElement("span");
+    tick.className = `event-tick severity-${event.severity || "info"}`;
+    tick.style.left = `${((timestamp - state.historyStart) / span) * 100}%`;
+    tick.title = `${event.event_label || "Event"} · ${formatTime(timestamp)}`;
+    ticks.append(tick);
   }
 }
 
 function focusEvent(event) {
-  const lat = Number(event.lat);
-  const lng = Number(event.lon);
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+  if (!state.map) return;
+  const current = currentReadings().find((item) => item.node_id === event.node_id);
+  const marker = state.markers.get(event.node_id);
+  const eventLat = Number(event.lat);
+  const eventLng = Number(event.lon);
+  const location = marker ? markerPosition(marker)
+    : Number.isFinite(eventLat) && Number.isFinite(eventLng) ? { lat: eventLat, lng: eventLng }
+      : current && hasMapPosition(current) ? { lat: Number(current.lat), lng: Number(current.lon) } : null;
+  if (!location) {
     showError(`No GPS position is available for ${event.node_id}.`);
     window.setTimeout(hideError, 3500);
     return;
   }
-  state.map.panTo({ lat, lng });
+  state.map.panTo(location);
   state.map.setZoom(Math.max(state.map.getZoom() || 13, 16));
-  const marker = state.markers.get(event.node_id);
-  if (marker) {
+  let selectedMarker = marker;
+  if (!selectedMarker && Number.isFinite(location.lat) && Number.isFinite(location.lng)) {
+    selectedMarker = new state.AdvancedMarkerElement({
+      map: state.map,
+      position: location,
+      title: event.node_id,
+      content: markerContent({ ...event, mode: "fixed" }),
+      gmpClickable: true,
+    });
+    state.markers.set(event.node_id, selectedMarker);
+    state.markerTargets.set(event.node_id, location);
+    addMarkerClickListener(event.node_id, selectedMarker, () => openInfoWindow(event, selectedMarker, "event"));
+  }
+  if (selectedMarker) {
     openInfoWindow({
       ...event,
       ts: eventTime(event),
-      event_label: event.event_label,
-    }, marker, "event");
+      mode: current && current.mode,
+      location_source: current && current.location_source,
+    }, selectedMarker, "event");
   }
 }
 
@@ -963,6 +1585,7 @@ function setSelectedTime(value) {
   state.selectedTime = value;
   updateReplayReadout(value);
   renderMapData();
+  renderLog();
 }
 
 function selectedTimeForSlider(value) {
@@ -972,7 +1595,7 @@ function selectedTimeForSlider(value) {
 }
 
 function shouldAutoCollapseLegend() {
-  return window.innerWidth < 1100;
+  return window.innerWidth < 1100 || (state.eventsOpen && window.innerWidth < 1440);
 }
 
 function updateLegendCollapse() {
@@ -1000,6 +1623,7 @@ function openThemeMenu() {
 
 function setEventsOpen(open) {
   state.eventsOpen = open;
+  $(".workspace").classList.toggle("events-open", open);
   const drawer = $("#log-drawer");
   drawer.classList.toggle("is-open", open);
   drawer.setAttribute("aria-hidden", String(!open));
@@ -1009,6 +1633,81 @@ function setEventsOpen(open) {
   updateLegendCollapse();
   if (open) $("#events-close").focus({ preventScroll: true });
   else $("#events-toggle").focus({ preventScroll: true });
+}
+
+function renderNodeOptions() {
+  const list = $("#node-options-list");
+  if (!list) return;
+  list.replaceChildren();
+  const masterRow = document.createElement("label");
+  masterRow.className = "node-option";
+  const master = document.createElement("input");
+  master.type = "checkbox";
+  master.className = "node-option-checkbox";
+  master.dataset.nodeCategory = "all";
+  const masterText = document.createElement("span");
+  masterText.textContent = "All nodes";
+  masterRow.append(master, masterText);
+  list.append(masterRow);
+
+  const divider = document.createElement("div");
+  divider.className = "node-option-divider";
+  divider.setAttribute("aria-hidden", "true");
+  list.append(divider);
+
+  for (const { value, label } of NODE_CATEGORY_OPTIONS) {
+    const row = document.createElement("label");
+    row.className = "node-option";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.className = "node-option-checkbox";
+    checkbox.dataset.nodeCategory = value;
+    const text = document.createElement("span");
+    text.textContent = label;
+    row.append(checkbox, text);
+    list.append(row);
+  }
+  list.querySelector('[data-node-category="all"]').addEventListener("change", () => {
+    state.nodeCategories = new Set(ALL_NODE_CATEGORIES);
+    updateNodeFilter();
+  });
+  list.querySelectorAll("[data-node-category]:not([data-node-category='all'])").forEach((checkbox) => {
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) state.nodeCategories.add(checkbox.dataset.nodeCategory);
+      else state.nodeCategories.delete(checkbox.dataset.nodeCategory);
+      updateNodeFilter();
+    });
+  });
+  syncNodeOptions();
+}
+
+function syncNodeOptions() {
+  const list = $("#node-options-list");
+  const count = state.nodeCategories.size;
+  const master = list.querySelector('[data-node-category="all"]');
+  if (master) {
+    master.checked = count === NODE_CATEGORY_OPTIONS.length;
+    master.indeterminate = count > 0 && count < NODE_CATEGORY_OPTIONS.length;
+  }
+  list.querySelectorAll("[data-node-category]:not([data-node-category='all'])").forEach((checkbox) => {
+    checkbox.checked = state.nodeCategories.has(checkbox.dataset.nodeCategory);
+  });
+}
+
+function updateNodeFilter() {
+  const selected = NODE_CATEGORY_OPTIONS.filter((option) => state.nodeCategories.has(option.value));
+  const summary = selected.length === NODE_CATEGORY_OPTIONS.length
+    ? "All nodes"
+    : selected.length === 0
+      ? "No nodes"
+      : selected.length === 1
+        ? selected[0].label
+        : selected.map((option) => option.summary).join(" + ");
+  $("#node-filter-label").textContent = summary;
+  $("#node-filter").setAttribute("aria-label", `Filter nodes: ${summary}`);
+  syncNodeOptions();
+  renderMapData();
+  renderLog();
 }
 
 function setupControls() {
@@ -1022,15 +1721,101 @@ function setupControls() {
       renderMapData();
     });
   });
-  $("#node-filter").addEventListener("change", (event) => {
-    state.filter = event.target.value;
-    renderMapData();
+  $("#node-filter").addEventListener("click", () => {
+    const options = $("#node-options");
+    const open = options.hidden;
+    options.hidden = !open;
+    $("#node-filter").setAttribute("aria-expanded", String(open));
+    if (open) {
+      renderNodeOptions();
+      $("#node-options-list").querySelector(".node-option-checkbox").focus({ preventScroll: true });
+    }
+  });
+  $("#node-options-list").addEventListener("keydown", (event) => {
+    const options = [...$("#node-options-list").querySelectorAll(".node-option-checkbox")];
+    const currentIndex = options.indexOf(document.activeElement);
+    let nextIndex;
+    if (event.key === "ArrowDown") nextIndex = (currentIndex + 1) % options.length;
+    else if (event.key === "ArrowUp") nextIndex = (currentIndex - 1 + options.length) % options.length;
+    else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = options.length - 1;
+    else if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      $("#node-options").hidden = true;
+      $("#node-filter").setAttribute("aria-expanded", "false");
+      $("#node-filter").focus({ preventScroll: true });
+      return;
+    } else {
+      return;
+    }
+    event.preventDefault();
+    options[nextIndex].focus({ preventScroll: true });
   });
   $("#events-toggle").addEventListener("click", () => setEventsOpen(!state.eventsOpen));
   $("#events-close").addEventListener("click", () => setEventsOpen(false));
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && state.eventsOpen) setEventsOpen(false);
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      if (!$("#theme-menu").hidden) {
+        event.preventDefault();
+        event.stopPropagation();
+        closeThemeMenu();
+        return;
+      }
+      if (!$("#node-options").hidden) {
+        event.preventDefault();
+        event.stopPropagation();
+        $("#node-options").hidden = true;
+        $("#node-filter").setAttribute("aria-expanded", "false");
+        $("#node-filter").focus({ preventScroll: true });
+        return;
+      }
+      if (state.activePopup && state.infoWindow) {
+        event.preventDefault();
+        event.stopPropagation();
+        closeInfoWindow();
+        return;
+      }
+      if (state.eventsOpen) {
+        event.preventDefault();
+        event.stopPropagation();
+        setEventsOpen(false);
+      }
+      return;
+    }
+    const target = event.target;
+    const editing = target instanceof HTMLElement
+      && (target.isContentEditable || target.matches("input, textarea, select"));
+    if (editing) return;
+    if (event.code === "Space") {
+      event.preventDefault();
+      $("#playback-toggle").click();
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      event.preventDefault();
+      stopPlayback();
+      const slider = $("#history-slider");
+      const step = event.key === "ArrowLeft" ? -1 : 1;
+      const next = Math.max(0, Math.min(Number(slider.max), Number(slider.value) + step));
+      slider.value = String(next);
+      setSelectedTime(next >= Number(slider.max) ? null : selectedTimeForSlider(next));
+    }
+  }, true);
+  document.querySelectorAll(".event-filter").forEach((button) => {
+    button.addEventListener("click", () => {
+      state.eventFilter = button.dataset.eventFilter;
+      document.querySelectorAll(".event-filter").forEach((item) => {
+        const selected = item === button;
+        item.classList.toggle("is-selected", selected);
+        item.setAttribute("aria-pressed", String(selected));
+      });
+      renderLog();
+    });
   });
+  $("#heatmap-opacity").addEventListener("input", (event) => {
+    state.heatmapOpacity = Number(event.target.value) / 100;
+    scheduleSurfaceUpdate();
+  });
+  $("#heatmap-opacity").value = String(Math.round(HEATMAP_ALPHA[state.resolvedTheme] * 100));
   $("#legend-toggle").addEventListener("click", () => {
     if (shouldAutoCollapseLegend()) return;
     state.legendExpanded = !state.legendExpanded;
@@ -1073,6 +1858,10 @@ function setupControls() {
     if (!$("#theme-control").contains(event.target) && !$("#theme-menu").hidden) {
       closeThemeMenu();
     }
+    if (!$("#node-select").contains(event.target) && !$("#node-options").hidden) {
+      $("#node-options").hidden = true;
+      $("#node-filter").setAttribute("aria-expanded", "false");
+    }
   });
   const systemTheme = window.matchMedia("(prefers-color-scheme: dark)");
   systemTheme.addEventListener("change", () => {
@@ -1084,7 +1873,18 @@ function setupControls() {
   $("#history-slider").addEventListener("input", (event) => {
     stopPlayback();
     const value = Number(event.target.value);
+    const time = value >= Number(event.target.max) ? Date.now() : selectedTimeForSlider(value);
+    $("#timeline-tooltip").textContent = BAKU_REPLAY_TIME.format(new Date(time));
+    $("#timeline-tooltip").classList.add("is-visible");
     setSelectedTime(value >= Number(event.target.max) ? null : selectedTimeForSlider(value));
+  });
+  $("#history-slider").addEventListener("change", () => $("#timeline-tooltip").classList.remove("is-visible"));
+  $("#playback-speed").addEventListener("change", (event) => {
+    state.playbackSpeed = Number(event.target.value);
+    if (state.playbackTimer) {
+      stopPlayback();
+      $("#playback-toggle").click();
+    }
   });
   $("#playback-toggle").addEventListener("click", () => {
     if (state.playbackTimer) {
@@ -1101,7 +1901,7 @@ function setupControls() {
       slider.value = String(next);
       setSelectedTime(next >= Number(slider.max) ? null : selectedTimeForSlider(next));
       if (next >= Number(slider.max)) stopPlayback();
-    }, 350);
+    }, 350 / state.playbackSpeed);
   });
   $("#return-live").addEventListener("click", () => {
     stopPlayback();
@@ -1152,6 +1952,7 @@ async function loadHistory() {
     if (eventsAtRequest.get(eventId) !== event) mergedEvents.set(eventId, event);
   }
   state.events = [...mergedEvents.values()];
+  state.historyLoaded = true;
   const slider = $("#history-slider");
   if (state.selectedTime === null) {
     slider.value = slider.max;
@@ -1163,16 +1964,6 @@ async function loadHistory() {
   renderMapData();
   renderLog();
   markStartup("history-rendered");
-}
-
-async function refreshSnapshot() {
-  try {
-    await loadHistory();
-    hideError();
-  } catch (error) {
-    console.error("History refresh failed", error);
-    showError(error.message || "Could not load telemetry history.");
-  }
 }
 
 async function initialize() {
@@ -1198,6 +1989,7 @@ async function initialize() {
     state.map = createMap();
     markStartup("map-created");
     attachMapLifecycleListeners(state.map);
+    installHeatmapOverlay();
     state.mapInitialPaintPending = true;
     state.infoWindow = createInfoWindow();
     window.requestAnimationFrame(() => {
@@ -1207,7 +1999,6 @@ async function initialize() {
     });
     await historyPromise;
     if (historyFailed) throw historyError;
-    state.refreshTimer = window.setInterval(refreshSnapshot, 60000);
   } catch (error) {
     console.error("Dashboard initialization failed", error);
     showError(error.message || "The dashboard could not be initialized.");
