@@ -10,3 +10,4 @@ __pycache__/
 *.sqlite*
 firmware/**/secrets.h
 firmware/**/build/
+up.bat
