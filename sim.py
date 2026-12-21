@@ -976,6 +976,8 @@ async def run_live(
         speed=speed,
         bounds=bounds,
     )
+    loop = asyncio.get_running_loop()
+    next_tick = loop.time()
     async with aiomqtt.Client(**client_options) as client:
         for step in messages:
             for packet, ground_truth in step:
@@ -985,7 +987,15 @@ async def run_live(
                     qos=1,
                 )
                 await client.publish("city/gt", ground_truth, qos=1)
-            await asyncio.sleep(clock.wall_delay)
+            next_tick += clock.wall_delay
+            delay = next_tick - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            else:
+                now_utc = datetime.now(UTC)
+                if (now_utc - clock.now).total_seconds() > 15.0:
+                    clock.now = now_utc - timedelta(seconds=STEP_SECONDS)
+                    next_tick = loop.time()
 
 
 def make_parser() -> argparse.ArgumentParser:
